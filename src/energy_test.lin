@@ -2,6 +2,7 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import std.json
 import std.testing
 
 @Test
@@ -247,5 +248,454 @@ fun TestAdversarialMalformedFramesAcrossAllSubProtocols(t: ^testing.Test) {
 	match TryDecodeMmsPdu(hugeBer.AsSlice(), limits) {
 		.Err(e) => t.Equal(e.kind, .LimitExceeded)
 		.Ok(_) => t.Fail("expected LimitExceeded on huge MMS BER length")
+	}
+}
+
+@Test
+fun TestIec104ControlFramesCp56BoundsAndPartialDecode(t: ^testing.Test) {
+	t.Equal(VERSION, "0.1.1")
+	let lim = GridLimits.Default()
+
+	// All 6 UFrameCommand round-trips.
+	let cmds: List[UFrameCommand] = [
+		.StartDtAct, .StartDtCon, .StopDtAct, .StopDtCon, .TestFrAct, .TestFrCon,
+	]
+	var i: I64 = 0
+	for i < cmds.Len() {
+		let b = cmds[i].ToByte()
+		t.Equal(t.AssertOk(UFrameCommand.FromByte(b)), cmds[i])
+		var wire = List[U8].New()
+		_ = t.AssertOk(EncodeIec104Frame(.UFrame(cmds[i]), lim, var wire))
+		let dec = t.AssertSome(t.AssertOk(TryDecodeIec104Frame(wire.AsSlice(), lim)))
+		match dec.0 {
+			.UFrame(c) => t.Equal(c, cmds[i])
+			_ => t.Fail("expected UFrame")
+		}
+		i += 1
+	}
+	match UFrameCommand.FromByte(0xFFu8) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame for unknown U-frame byte")
+	}
+
+	// S-Frame round-trip + partial frame returns .None.
+	var sWire = List[U8].New()
+	_ = t.AssertOk(EncodeIec104Frame(.SFrame(1234u16), lim, var sWire))
+	t.Assert(match t.AssertOk(TryDecodeIec104Frame(sWire.AsSlice()[0..3], lim)) {
+		.None => true
+		.Some(_) => false
+	})
+	match t.AssertSome(t.AssertOk(TryDecodeIec104Frame(sWire.AsSlice(), lim))).0 {
+		.SFrame(nr) => t.Equal(nr, 1234u16)
+		_ => t.Fail("expected SFrame")
+	}
+
+	// CP56Time2a invalid range rejected on encode and decode.
+	let badTs = Cp56Time2a{
+		milliseconds: 60_000u16
+		minute: 0u8
+		hour: 0u8
+		dayOfMonth: 1u8
+		month: 1u8
+		year: 26u8
+	}
+	let tsOut = List[U8].New()
+	match badTs.EncodeInto(tsOut) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame for ms=60000")
+	}
+	let badRawTs: Array[U8, 7] = [0xFFu8, 0xFFu8, 0u8, 0u8, 1u8, 1u8, 26u8]
+	match Cp56Time2a.Decode(badRawTs.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .DecodeError)
+		.Ok(_) => t.Fail("expected DecodeError for out-of-range CP56Time2a")
+	}
+	match Cp56Time2a.Decode(badRawTs.AsSlice()[0..5], 0) {
+		.Err(e) => t.Equal(e.kind, .DecodeError)
+		.Ok(_) => t.Fail("expected DecodeError for truncated CP56Time2a")
+	}
+}
+
+@Test
+fun TestIec104AsduVariantsSequenceAndStationGuards(t: ^testing.Test) {
+	let lim = GridLimits.Default()
+	let ts = Cp56Time2a{
+		milliseconds: 1_500u16
+		minute: 5u8
+		hour: 10u8
+		dayOfMonth: 15u8
+		month: 6u8
+		year: 26u8
+	}
+
+	// Sequential M_ME_NB_1 (isSequence = true) round-trip.
+	let seqAsdu = Iec104Asdu{
+		typeId: ASDU_M_ME_NB_1
+		isSequence: true
+		cot: COT_PERIODIC
+		commonAddr: 2u16
+		objects: [
+			Iec104InfoObject{ ioa: 500u32; value: .MeasuredScaled(100i16, 0u8) },
+			Iec104InfoObject{ ioa: 501u32; value: .MeasuredScaled(-200i16, 0u8) },
+		]
+	}
+	var wire = List[U8].New()
+	_ = t.AssertOk(EncodeIec104Frame(.IFrame(0u16, 0u16, seqAsdu), lim, var wire))
+	match t.AssertSome(t.AssertOk(TryDecodeIec104Frame(wire.AsSlice(), lim))).0 {
+		.IFrame(_, _, a) => {
+			t.Assert(a.isSequence)
+			t.Equal(a.objects.Len(), 2)
+			t.Equal(a.objects[0].ioa, 500u32)
+			t.Equal(a.objects[1].ioa, 501u32)
+		}
+		_ => t.Fail("expected sequential IFrame")
+	}
+
+	// SinglePointTime, SingleCommand, DoubleCommand round-trips.
+	let spTimeAsdu = Iec104Asdu{
+		typeId: ASDU_M_SP_TB_1
+		cot: COT_SPONTANEOUS
+		commonAddr: 1u16
+		objects: [Iec104InfoObject{ ioa: 10u32; value: .SinglePointTime(true, 0u8, ts) }]
+	}
+	let encSp = t.AssertOk(EncodeAsdu(spTimeAsdu))
+	let decSp = t.AssertOk(DecodeAsdu(encSp.AsSlice()))
+	t.Equal(decSp.objects.Len(), 1)
+
+	let cmdAsdu = Iec104Asdu{
+		typeId: ASDU_C_SC_NA_1
+		cot: COT_ACTIVATION
+		commonAddr: 1u16
+		objects: [Iec104InfoObject{ ioa: 20u32; value: .SingleCommand(true, false) }]
+	}
+	_ = t.AssertOk(DecodeAsdu(t.AssertOk(EncodeAsdu(cmdAsdu)).AsSlice()))
+
+	let dcmdAsdu = Iec104Asdu{
+		typeId: ASDU_C_DC_NA_1
+		cot: COT_ACTIVATION
+		commonAddr: 1u16
+		objects: [Iec104InfoObject{ ioa: 21u32; value: .DoubleCommand(2u8, true) }]
+	}
+	_ = t.AssertOk(DecodeAsdu(t.AssertOk(EncodeAsdu(dcmdAsdu)).AsSlice()))
+
+	// Empty ASDU rejected.
+	let emptyAsdu = Iec104Asdu{
+		typeId: ASDU_M_SP_NA_1
+		cot: COT_SPONTANEOUS
+		commonAddr: 1u16
+		objects: []
+	}
+	match EncodeAsdu(emptyAsdu) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame on empty ASDU")
+	}
+
+	// Iec104Station rejects General Interrogation before STARTDT, and handles TESTFR / STOPDT cleanly.
+	var cli = Iec104Station.NewClient(1u16)
+	var srv = Iec104Station.NewServer(1u16)
+	match cli.BuildGeneralInterrogation() {
+		.Err(e) => t.Equal(e.kind, .ProtocolState)
+		.Ok(_) => t.Fail("expected ProtocolState before STARTDT")
+	}
+	let testReplies = t.AssertOk(srv.HandleFrame(cli.BuildTestFr()))
+	match testReplies[0] {
+		.UFrame(cmd) => t.Equal(cmd, .TestFrCon)
+		_ => t.Fail("expected TestFrCon")
+	}
+	let sc = t.AssertOk(srv.HandleFrame(cli.BuildStartDt()))
+	_ = t.AssertOk(cli.HandleFrame(sc[0]))
+	let stopReplies = t.AssertOk(srv.HandleFrame(cli.BuildStopDt()))
+	_ = t.AssertOk(cli.HandleFrame(stopReplies[0]))
+	t.Assert(!cli.dtActive && !srv.dtActive)
+}
+
+@Test
+fun TestDlt645AdversarialFramesBcdAndWriteRegister(t: ^testing.Test) {
+	let lim = GridLimits{ maxDlt645DataLen: 16 }
+
+	// Invalid address formats & invalid BCD nibbles.
+	match ParseDlt645Address("12345") {
+		.Err(e) => t.Equal(e.kind, .DecodeError)
+		.Ok(_) => t.Fail("expected DecodeError on short address")
+	}
+	match ParseDlt645Address("1234567890AB") {
+		.Err(e) => t.Equal(e.kind, .DecodeError)
+		.Ok(_) => t.Fail("expected DecodeError on non-digit address")
+	}
+	let badBcdAddr: Array[U8, 6] = [0xABu8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	match FormatDlt645Address(badBcdAddr) {
+		.Err(e) => t.Equal(e.kind, .DecodeError)
+		.Ok(_) => t.Fail("expected DecodeError on non-BCD address nibble")
+	}
+	match EncodeBcdLe(100, 1) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame on BCD width overflow")
+	}
+	let badVal: Array[U8, 2] = [0xFAu8, 0x01u8]
+	match DecodeBcdVoltageV(badVal.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, .DecodeError)
+		.Ok(_) => t.Fail("expected DecodeError on invalid BCD nibble")
+	}
+
+	// Missing delimiters, wrong terminator, and > maxDlt645DataLen rejected.
+	let noStart: Array[U8, 4] = [0xFEu8, 0xFEu8, 0x99u8, 0x00u8]
+	match TryDecodeDlt645Frame(noStart.AsSlice(), lim) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame on missing 0x68")
+	}
+	let noSecond: Array[U8, 12] = [
+		0x68u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0x99u8, 0x11u8, 0u8, 0u8, 0x16u8,
+	]
+	match TryDecodeDlt645Frame(noSecond.AsSlice(), lim) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame on missing second 0x68")
+	}
+	let tooLong: Array[U8, 12] = [
+		0x68u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0x68u8, 0x11u8, 50u8, 0u8, 0x16u8,
+	]
+	match TryDecodeDlt645Frame(tooLong.AsSlice(), lim) {
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded on dataLen > maxDlt645DataLen")
+	}
+	// Preamble-only buffer returns .None.
+	let preOnly: Array[U8, 4] = [0xFEu8, 0xFEu8, 0xFEu8, 0xFEu8]
+	t.Assert(match t.AssertOk(TryDecodeDlt645Frame(preOnly.AsSlice(), lim)) {
+		.None => true
+		.Some(_) => false
+	})
+
+	// Meter WriteData, short WriteData error, missing DI error, and unknown control code.
+	let addr = t.AssertOk(ParseDlt645Address("000000000001"))
+	let meter = Dlt645MeterCore.New(addr)
+	let missResp = t.AssertOk(meter.HandleFrame(BuildDlt645ReadRequest(addr, DI_TOTAL_ACTIVE_ENERGY)))
+	t.Equal(missResp.control, DLT645_CTRL_READ_DATA_ERR)
+
+	let wData = List[U8].New()
+	AppendDataIdentifier(wData, DI_PHASE_A_VOLTAGE)
+	wData.AppendSlice(b"\x00\x00\x00\x00\x01\x02\x03\x04") // 4B password + 4B operator
+	wData.AppendSlice(t.AssertOk(EncodeBcdLe(2_310, 2)).AsSlice())
+	let wResp = t.AssertOk(meter.HandleFrame(Dlt645Frame{ address: addr; control: DLT645_CTRL_WRITE_DATA; data: wData }))
+	t.Equal(wResp.control, DLT645_CTRL_WRITE_DATA_OK)
+	let rBack = t.AssertOk(meter.HandleFrame(BuildDlt645ReadRequest(addr, DI_PHASE_A_VOLTAGE)))
+	let v = t.AssertOk(DecodeBcdVoltageV(rBack.data.AsSlice()[4..6]))
+	t.Assert(v > 230.9 && v < 231.1)
+
+	let shortWrite = t.AssertOk(meter.HandleFrame(Dlt645Frame{
+		address: addr
+		control: DLT645_CTRL_WRITE_DATA
+		data: [0x01u8, 0x02u8]
+	}))
+	t.Equal(shortWrite.control, DLT645_CTRL_WRITE_DATA_ERR)
+
+	match meter.HandleFrame(Dlt645Frame{ address: addr; control: 0x77u8; data: [] }) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame on unsupported DL/T 645 control code")
+	}
+}
+
+@Test
+fun TestOcppCallErrorInvalidFramesAndV201Authorize(t: ^testing.Test) {
+	let lim = GridLimits{ maxOcppMessageBytes: 256; maxOcppJsonDepth: 8 }
+
+	// CALLERROR encode + decode round-trip.
+	let errFrame = OcppMessage.CallError("err-1", "GenericError", "bad payload", .Obj(Map[String, json.Value].New()))
+	let errJson = t.AssertOk(EncodeOcppMessage(errFrame, lim))
+	match t.AssertOk(DecodeOcppMessage(errJson, lim)) {
+		.CallError(uid, code, desc, _) => {
+			t.Equal(uid, "err-1")
+			t.Equal(code, "GenericError")
+			t.Equal(desc, "bad payload")
+		}
+		_ => t.Fail("expected CallError")
+	}
+
+	// Malformed OCPP frames rejected cleanly.
+	match DecodeOcppMessage("{}", lim) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame for non-array JSON")
+	}
+	match DecodeOcppMessage(#"[2,"","Boot",{}]"#, lim) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame for empty UniqueId")
+	}
+	match DecodeOcppMessage(#"[2,"u1","Boot","not-an-obj"]"#, lim) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame for non-object payload")
+	}
+	match DecodeOcppMessage(#"[9,"u1",{}]"#, lim) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame for unknown MessageTypeId")
+	}
+
+	// OCPP 2.0.1 Authorize + unauthorized tag + unsupported action -> NotImplemented.
+	var cp201 = OcppChargePoint.New(.V201, "CP-201")
+	var csms = OcppCentralSystem.New(["OK-TAG"])
+	let authOk = csms.HandleCall(cp201.BuildAuthorize("OK-TAG"))
+	match authOk {
+		.CallResult(_, payload) => {
+			let info = t.AssertSome(payload.GetObj("idTagInfo"))
+			t.Equal(t.AssertSome(t.AssertSome(info.Get("status")).AsStr()), "Accepted")
+		}
+		_ => t.Fail("expected CallResult")
+	}
+	let authBad = csms.HandleCall(cp201.BuildAuthorize("ROGUE"))
+	match authBad {
+		.CallResult(_, payload) => {
+			let info = t.AssertSome(payload.GetObj("idTagInfo"))
+			t.Equal(t.AssertSome(t.AssertSome(info.Get("status")).AsStr()), "Invalid")
+		}
+		_ => t.Fail("expected CallResult for invalid tag")
+	}
+	let unknownReply = csms.HandleCall(.Call("u99", "UnknownAction", .Obj(Map[String, json.Value].New())))
+	match cp201.HandleReply(unknownReply) {
+		.Err(e) => t.Equal(e.kind, .ProtocolState)
+		.Ok(_) => t.Fail("expected ProtocolState on CallError")
+	}
+	match cp201.HandleReply(.CallResult("missing-id", .Obj(Map[String, json.Value].New()))) {
+		.Err(e) => t.Equal(e.kind, .ProtocolState)
+		.Ok(_) => t.Fail("expected ProtocolState on unknown UniqueId")
+	}
+}
+
+@Test
+fun TestMmsDataTypesDepthBombsAndServerErrors(t: ^testing.Test) {
+	let lim = GridLimits{ maxMmsFrameBytes: 1024; maxMmsBerDepth: 3; maxCollectionItems: 8 }
+
+	// Structure containing Boolean, negative Integer, Unsigned, Float32, VisibleString.
+	let structVal = MmsData.Structure([.Boolean(false), .Integer(-500), .Unsigned(42u64), .Float32(12.5f32), .VisibleString("IED-01")])
+	let buf = List[U8].New()
+	_ = t.AssertOk(EncodeMmsData(structVal, 0, lim, buf))
+	let dec = t.AssertOk(DecodeMmsData(buf.AsSlice(), 0, 0, lim)).0
+	match dec {
+		.Structure(items) => {
+			t.Equal(items.Len(), 5)
+			match items[1] {
+				.Integer(n) => t.Equal(n, -500)
+				_ => t.Fail("expected negative Integer")
+			}
+			match items[4] {
+				.VisibleString(s) => t.Equal(s, "IED-01")
+				_ => t.Fail("expected VisibleString")
+			}
+		}
+		_ => t.Fail("expected Structure")
+	}
+
+	// Nesting depth bomb (> maxMmsBerDepth=3) rejected on both encode and decode.
+	let deepRaw: Array[U8, 12] = [
+		0xA2u8, 10u8, 0xA2u8, 8u8, 0xA2u8, 6u8, 0xA2u8, 4u8, 0xA2u8, 2u8, 0x83u8, 0u8,
+	]
+	match DecodeMmsData(deepRaw.AsSlice(), 0, 0, lim) {
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded on deep MMS structure")
+	}
+
+	// ConfirmedError round-trip + uninitiated / missing-item server responses.
+	var srv = MmsServerCore.New()
+	match srv.HandlePdu(.ReadRequest(3, MmsObjectRef{ domainId: "LD0"; itemId: "X" })) {
+		.ConfirmedError(invId, code) => {
+			t.Equal(invId, 3)
+			t.Equal(code, 1)
+		}
+		_ => t.Fail("expected ConfirmedError before Initiate")
+	}
+	_ = srv.HandlePdu(.InitiateRequest(MmsInitiateParams{}))
+	match srv.HandlePdu(.ReadRequest(4, MmsObjectRef{ domainId: "LD0"; itemId: "MISSING" })) {
+		.ConfirmedError(invId, code) => {
+			t.Equal(invId, 4)
+			t.Equal(code, 10)
+		}
+		_ => t.Fail("expected ConfirmedError(10) on missing item")
+	}
+
+	var errWire = List[U8].New()
+	_ = t.AssertOk(EncodeMmsPdu(.ConfirmedError(9, 10), lim, var errWire))
+	match t.AssertSome(t.AssertOk(TryDecodeMmsPdu(errWire.AsSlice(), lim))).0 {
+		.ConfirmedError(invId, code) => {
+			t.Equal(invId, 9)
+			t.Equal(code, 10)
+		}
+		_ => t.Fail("expected ConfirmedError decode")
+	}
+}
+
+@Test
+fun TestGridLimitsValidationAndErrors(t: ^testing.Test) {
+	let bad1 = GridLimits{ maxIec104ApduLen: 254 }
+	match bad1.Validate() {
+		.Err(e) => {
+			t.Equal(e.kind, .InvalidConfig)
+			t.Assert(e.ToString().Contains("invalid_config"))
+		}
+		.Ok(_) => t.Fail("expected InvalidConfig for maxIec104ApduLen=254")
+	}
+	let bad2 = GridLimits{ maxDlt645DataLen: 0 }
+	match bad2.Validate() {
+		.Err(e) => t.Equal(e.kind, .InvalidConfig)
+		.Ok(_) => t.Fail("expected InvalidConfig for maxDlt645DataLen=0")
+	}
+	let bad3 = GridLimits{ maxMmsBerDepth: 100 }
+	match bad3.Validate() {
+		.Err(e) => t.Equal(e.kind, .InvalidConfig)
+		.Ok(_) => t.Fail("expected InvalidConfig for maxMmsBerDepth=100")
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestEnergyConcurrentCodecsRace(t: ^testing.Test) {
+	let handles: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let h = spawn {
+			let lim = GridLimits.Default()
+			var ok = true
+			var i: I64 = 0
+			for i < 25 {
+				// 1. DL/T 645
+				let addr = match ParseDlt645Address("123456789012") {
+					.Ok(a) => a
+					.Err(_) => return false
+				}
+				var dWire = List[U8].New()
+				if let .Err(_) = EncodeDlt645Frame(BuildDlt645ReadRequest(addr, DI_TOTAL_ACTIVE_ENERGY), true, lim, var dWire) {
+					ok = false
+				}
+				if let .Err(_) = TryDecodeDlt645Frame(dWire.AsSlice(), lim) {
+					ok = false
+				}
+				// 2. OCPP
+				var cp = OcppChargePoint.New(.V16J, "CP-" + wid.ToString())
+				var csms = OcppCentralSystem.New(["TAG"])
+				let boot = cp.BuildBootNotification("Lin", "M1")
+				if let .Ok(txt) = EncodeOcppMessage(boot, lim) {
+					if let .Ok(dec) = DecodeOcppMessage(txt, lim) {
+						let rep = csms.HandleCall(dec)
+						if let .Err(_) = cp.HandleReply(rep) {
+							ok = false
+						}
+					} else {
+						ok = false
+					}
+				} else {
+					ok = false
+				}
+				// 3. MMS
+				var mWire = List[U8].New()
+				if let .Err(_) = EncodeMmsPdu(.InformationReport("RPT", .Integer(wid * 100 + i)), lim, var mWire) {
+					ok = false
+				}
+				if let .Err(_) = TryDecodeMmsPdu(mWire.AsSlice(), lim) {
+					ok = false
+				}
+				i += 1
+			}
+			ok
+		}
+		handles.Push(h)
+		w += 1
+	}
+	for h in handles {
+		t.Assert(h.Join(), "concurrent energy codec worker failed")
 	}
 }

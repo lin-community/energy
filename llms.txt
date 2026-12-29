@@ -1,0 +1,164 @@
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `energy` [Requires: `HAS_NET`]
+DL/T 645-2007 smart electricity meter framing, BCD address/value codecs, and Sans-IO mock meter.
+- `pub const DLT645_PREAMBLE: U8` — DL/T 645-2007 frame delimiters and control codes.
+- `pub const DLT645_START: U8` — DL/T 645-2007 frame delimiters and control codes.
+- `pub const DLT645_END: U8` — DL/T 645-2007 frame delimiters and control codes.
+- `pub const DLT645_CTRL_READ_DATA: U8`
+- `pub const DLT645_CTRL_READ_DATA_OK: U8`
+- `pub const DLT645_CTRL_READ_DATA_ERR: U8`
+- `pub const DLT645_CTRL_READ_ADDR: U8`
+- `pub const DLT645_CTRL_WRITE_DATA: U8`
+- `pub const DLT645_CTRL_WRITE_DATA_OK: U8`
+- `pub const DLT645_CTRL_WRITE_DATA_ERR: U8`
+- `pub const DI_TOTAL_ACTIVE_ENERGY: U32` — Well-known DL/T 645-2007 4-byte Data Identifiers (`DI3..DI0` big-endian logical value).
+- `pub const DI_PHASE_A_VOLTAGE: U32` — Well-known DL/T 645-2007 4-byte Data Identifiers (`DI3..DI0` big-endian logical value).
+- `pub const DI_PHASE_A_CURRENT: U32` — Well-known DL/T 645-2007 4-byte Data Identifiers (`DI3..DI0` big-endian logical value).
+- `pub struct Dlt645Frame { pub address: Array[U8,6] pub control: U8 pub data: List[U8] }` — Decoded DL/T 645-2007 frame with decoded (post `-0x33`) payload bytes.
+- `pub fun ParseDlt645Address(digits: String) -> Result[Array[U8,6],GridError]` — Parses a 12-digit ASCII meter address (e.g. `"123456789012"`) into 6-byte wire BCD (`A0..A5`).
+- `pub fun FormatDlt645Address(addr: Array[U8,6]) -> Result[String,GridError]` — Formats a 6-byte wire BCD meter address (`A0..A5`) into a 12-digit ASCII string.
+- `pub fun ComputeDlt645Checksum(slice: Slice[U8]) -> U8` — Computes the DL/T 645-2007 mod-256 CS checksum over `slice`.
+- `pub fun AppendDataIdentifier(out: List[U8], di: U32)` — Encodes a 4-byte Data Identifier (`DI3..DI0`) into wire order (`DI0, DI1, DI2, DI3`).
+- `pub fun ReadDataIdentifier(data: Slice[U8], offset: I64) -> Result[U32,GridError]` — Decodes a 4-byte Data Identifier from wire order (`DI0..DI3`) at `offset`.
+- `pub fun EncodeBcdLe(val: I64, byteCount: I64) -> Result[List[U8],GridError]` — Encodes an unsigned integer `val` into `byteCount` little-endian BCD bytes (2 digits per byte).
+- `pub fun DecodeBcdLe(raw: Slice[U8]) -> Result[I64,GridError]` — Decodes `raw` little-endian BCD bytes into an unsigned integer.
+- `pub fun DecodeBcdEnergyKwh(raw: Slice[U8]) -> Result[F64,GridError]` — Decodes a 4-byte BCD energy reading (`XXXXXX.XX kWh`) as `F64`.
+- `pub fun DecodeBcdVoltageV(raw: Slice[U8]) -> Result[F64,GridError]` — Decodes a 2-byte BCD voltage reading (`XXX.X V`) as `F64`.
+- `pub fun DecodeBcdCurrentA(raw: Slice[U8]) -> Result[F64,GridError]` — Decodes a 3-byte signed BCD current reading (`sXXX.XXX A`, MSB bit 7 = negative) as `F64`.
+- `pub fun EncodeDlt645Frame(frame: Dlt645Frame, withPreamble: Bool, limits: GridLimits, var out: List[U8]) -> Result[Unit,GridError]` — Encodes a `Dlt645Frame` onto the wire (applying `+0x33` offset, mod-256 CS checksum, and `0x16` terminator).
+- `pub fun TryDecodeDlt645Frame(buf: Slice[U8], limits: GridLimits) -> Result[Option[AnonPos(Dlt645Frame,I64)],GridError]` — Attempts to decode one complete `Dlt645Frame` from `buf` (skipping leading `0xFE` preambles).
+- `pub fun BuildDlt645ReadRequest(addr: Array[U8,6], di: U32) -> Dlt645Frame` — Builds a DL/T 645-2007 `ReadData` (`0x11`) request frame for `di`.
+- `pub struct Dlt645MeterCore { pub address: Array[U8,6] /* private fields */ }` — Sans-IO simulated DL/T 645-2007 smart meter answering Read/Write DI frames.
+- `pub fun Dlt645MeterCore.New(address: Array[U8,6]) -> Dlt645MeterCore` — Creates a new `Dlt645MeterCore` with `address`.
+- `pub fun Dlt645MeterCore.SetRegister(self, di: U32, value: Slice[U8])` — Sets the raw BCD register value for Data Identifier `di`.
+- `pub fun Dlt645MeterCore.HandleFrame(self, req: Dlt645Frame) -> Result[Dlt645Frame,GridError]` — Handles an inbound DL/T 645 request frame and returns the response frame.
+- `pub const VERSION: String` — Package version matching `lin.toml`.
+- `pub enum GridErrorKind { InvalidConfig InvalidFrame ChecksumMismatch LimitExceeded DecodeError SequenceError ProtocolState NotFound Transport }` — Classification of a `energy` protocol or transport error.
+- `pub fun GridErrorKind.Eq(self, other: GridErrorKind) -> Bool` — Returns `true` if both error kinds match.
+- `pub fun GridErrorKind.ToString(self) -> String` — Returns the canonical lowercase label for this error kind.
+- `pub struct GridError { pub kind: GridErrorKind pub message: String }` — Structured error returned across IEC 104, DL/T 645, OCPP, and MMS-lite codecs.
+- `pub fun GridError.New(kind: GridErrorKind, message: String) -> GridError` — Creates a `GridError` with `kind` and `message`.
+- `pub fun GridError.ToString(self) -> String` — Formats this error as `<kind>: <message>`.
+- `pub struct GridLimits { pub maxIec104ApduLen: I64 pub maxDlt645DataLen: I64 pub maxOcppMessageBytes: I64 pub maxOcppJsonDepth: I64 pub maxMmsFrameBytes: I64 pub maxMmsBerDepth: I64 pub maxCollectionItems: I64 }` — Resource bounds protecting IEC 104, DL/T 645, OCPP JSON-RPC, and MMS BER decoders.
+- `pub fun GridLimits.Default() -> GridLimits` — Returns default safe protocol limits.
+- `pub fun GridLimits.Validate(self) -> Result[Unit,GridError]` — Validates that all configured limits are strictly positive and within spec bounds.
+- `pub const IEC104_START_BYTE: U8` — IEC 104 APCI start byte (`0x68`).
+- `pub const IEC104_SEQ_MOD: U16` — IEC 104 15-bit sequence number modulus (`32768`).
+- `pub const ASDU_M_SP_NA_1: U8` — Standard IEC 60870-5-104 ASDU Type IDs.
+- `pub const ASDU_M_DP_NA_1: U8` — Standard IEC 60870-5-104 ASDU Type IDs.
+- `pub const ASDU_M_ME_NB_1: U8` — Standard IEC 60870-5-104 ASDU Type IDs.
+- `pub const ASDU_M_ME_NC_1: U8` — Standard IEC 60870-5-104 ASDU Type IDs.
+- `pub const ASDU_M_SP_TB_1: U8`
+- `pub const ASDU_M_ME_TF_1: U8`
+- `pub const ASDU_C_SC_NA_1: U8`
+- `pub const ASDU_C_DC_NA_1: U8`
+- `pub const ASDU_C_IC_NA_1: U8`
+- `pub const COT_PERIODIC: U8` — Standard Causes of Transmission (`COT`).
+- `pub const COT_BACKGROUND: U8` — Standard Causes of Transmission (`COT`).
+- `pub const COT_SPONTANEOUS: U8` — Standard Causes of Transmission (`COT`).
+- `pub const COT_ACTIVATION: U8` — Standard Causes of Transmission (`COT`).
+- `pub const COT_ACTIVATION_CON: U8`
+- `pub const COT_DEACTIVATION: U8`
+- `pub const COT_ACTIVATION_TERM: U8`
+- `pub const COT_INTERROGATED_BY_STATION: U8`
+- `pub enum UFrameCommand { StartDtAct StartDtCon StopDtAct StopDtCon TestFrAct TestFrCon }` — IEC 104 U-frame unnumbered control function.
+- `pub fun UFrameCommand.ToByte(self) -> U8` — Encodes this U-frame command to the first APCI control octet.
+- `pub fun UFrameCommand.FromByte(b: U8) -> Result[UFrameCommand,GridError]` — Decodes the first APCI control octet into a `UFrameCommand`.
+- `pub fun UFrameCommand.Eq(self, other: UFrameCommand) -> Bool` — Returns `true` if both commands match.
+- `pub struct Cp56Time2a { pub milliseconds: U16 pub minute: U8 pub invalid: Bool pub hour: U8 pub summerTime: Bool pub dayOfMonth: U8 pub dayOfWeek: U8 pub month: U8 pub year: U8 }` — 7-byte IEC 60870-5-101/104 `CP56Time2a` binary timestamp.
+- `pub fun Cp56Time2a.EncodeInto(self, out: List[U8]) -> Result[Unit,GridError]` — Encodes this timestamp into 7 bytes appended to `out`.
+- `pub fun Cp56Time2a.Decode(buf: Slice[U8], offset: I64) -> Result[Cp56Time2a,GridError]` — Decodes a 7-byte `CP56Time2a` timestamp starting at `offset` in `buf`.
+- `pub fun Cp56Time2a.Eq(self, other: Cp56Time2a) -> Bool` — Returns `true` if all timestamp fields match.
+- `pub enum Iec104ObjectValue { SinglePoint(Bool, U8) DoublePoint(U8, U8) MeasuredScaled(I16, U8) MeasuredFloat(F32, U8) SinglePointTime(Bool, U8, Cp56Time2a) MeasuredFloatTime(F32, U8, Cp56Time2a) SingleCommand(Bool, Bool) DoubleCommand(U8, Bool) InterrogationQoi(U8) }` — Typed IEC 104 Information Object value.
+- `pub struct Iec104InfoObject { pub ioa: U32 pub value: Iec104ObjectValue }` — A single IEC 104 Information Object (`24-bit IOA` + typed value).
+- `pub struct Iec104Asdu { pub typeId: U8 pub isSequence: Bool pub cot: U8 pub negativeConfirm: Bool pub testBit: Bool pub originatorAddr: U8 pub commonAddr: U16 pub objects: List[Iec104InfoObject] }` — Decoded IEC 60870-5-104 ASDU.
+- `pub enum Iec104Frame { IFrame(U16, U16, Iec104Asdu) SFrame(U16) UFrame(UFrameCommand) }` — Decoded IEC 60870-5-104 APDU frame (`I`, `S`, or `U` format).
+- `pub fun NextSeq15(seq: U16) -> U16` — Advances a 15-bit IEC 104 sequence number modulo 32768.
+- `pub fun SeqDiff15(newer: U16, older: U16) -> I64` — Computes forward modular distance `(newer - older) mod 32768`.
+- `pub fun EncodeAsdu(asdu: Iec104Asdu) -> Result[List[U8],GridError]` — Encodes an `Iec104Asdu` into bytes.
+- `pub fun DecodeAsdu(buf: Slice[U8]) -> Result[Iec104Asdu,GridError]` — Decodes an `Iec104Asdu` from bytes.
+- `pub fun EncodeIec104Frame(frame: Iec104Frame, limits: GridLimits, var out: List[U8]) -> Result[Unit,GridError]` — Encodes an `Iec104Frame` into APCI+ASDU wire bytes, appending to `out`.
+- `pub fun TryDecodeIec104Frame(buf: Slice[U8], limits: GridLimits) -> Result[Option[AnonPos(Iec104Frame,I64)],GridError]` — Attempts to decode one complete `Iec104Frame` from `buf`, returning `(frame, consumedBytes)` or `.None` on half-packet.
+- `pub struct Iec104Station { pub isServer: Bool pub commonAddr: U16 pub dtActive: Bool pub vS: U16 pub vR: U16 pub ackSeq: U16 pub unackedRecv: I64 pub kWindow: I64 pub wThreshold: I64 pub telemetryPoints: List[Iec104InfoObject] pub receivedAsdus: List[Iec104Asdu] }` — Sans-IO IEC 60870-5-104 Client / Server station state machine with mod-32768 `k`/`w` windowing.
+- `pub fun Iec104Station.NewClient(commonAddr: U16) -> Iec104Station` — Creates a new IEC 104 Client station (`k = 12`, `w = 8`).
+- `pub fun Iec104Station.NewServer(commonAddr: U16) -> Iec104Station` — Creates a new IEC 104 Server / Outstation (`k = 12`, `w = 8`).
+- `pub fun Iec104Station.AddTelemetryPoint(self, obj: Iec104InfoObject)` — Registers a telemetry point reported during General Interrogation (`C_IC_NA_1`).
+- `pub fun Iec104Station.InFlightCount(self) -> I64` — Returns the number of unacknowledged outbound I-frames in flight (`(vS - ackSeq) mod 32768`).
+- `pub fun Iec104Station.BuildStartDt(self) -> Iec104Frame` — Builds an outbound `STARTDT act` U-frame.
+- `pub fun Iec104Station.BuildStopDt(self) -> Iec104Frame` — Builds an outbound `STOPDT act` U-frame.
+- `pub fun Iec104Station.BuildTestFr(self) -> Iec104Frame` — Builds an outbound `TESTFR act` U-frame.
+- `pub fun Iec104Station.BuildSupervisoryAck(var self) -> Iec104Frame` — Builds an outbound supervisory S-frame acknowledging `vR`.
+- `pub fun Iec104Station.BuildIFrame(var self, asdu: Iec104Asdu) -> Result[Iec104Frame,GridError]` — Builds an outbound I-frame carrying `asdu`, enforcing `dtActive` and `k`-window backpressure.
+- `pub fun Iec104Station.BuildGeneralInterrogation(var self) -> Result[Iec104Frame,GridError]` — Builds a General Interrogation (`C_IC_NA_1`, QOI=20) I-frame.
+- `pub fun Iec104Station.HandleFrame(var self, frame: Iec104Frame) -> Result[List[Iec104Frame],GridError]` — Processes an inbound `Iec104Frame` and returns zero or more protocol reply frames.
+- `pub const MMS_TAG_CONFIRMED_REQ: U8` — MMS-lite outer context-specific BER tags (ISO 9506).
+- `pub const MMS_TAG_CONFIRMED_RESP: U8` — MMS-lite outer context-specific BER tags (ISO 9506).
+- `pub const MMS_TAG_CONFIRMED_ERR: U8` — MMS-lite outer context-specific BER tags (ISO 9506).
+- `pub const MMS_TAG_UNCONFIRMED: U8` — MMS-lite outer context-specific BER tags (ISO 9506).
+- `pub const MMS_TAG_INITIATE_REQ: U8`
+- `pub const MMS_TAG_INITIATE_RESP: U8`
+- `pub const MMS_SVC_READ: U8` — MMS-lite inner service tags.
+- `pub const MMS_SVC_INFO_REPORT: U8` — MMS-lite inner service tags.
+- `pub struct BerTlv { pub tag: U8 pub value: List[U8] }` — A decoded BER TLV node.
+- `pub fun EncodeBerTlv(tag: U8, value: Slice[U8], out: List[U8]) -> Result[Unit,GridError]` — Encodes a definite-length BER TLV into `out`.
+- `pub fun PeekBerLength(buf: Slice[U8], limits: GridLimits) -> Result[Option[AnonPos(I64,I64)],GridError]` — Probes the total byte length of one definite-length BER TLV in `buf`, or `.None` if incomplete.
+- `pub fun DecodeBerTlv(buf: Slice[U8], offset: I64, limits: GridLimits) -> Result[AnonPos(BerTlv,I64),GridError]` — Decodes one definite-length BER TLV at `offset`, returning `(tlv, nextOffset)`.
+- `pub enum MmsData { Boolean(Bool) Integer(I64) Unsigned(U64) Float32(F32) VisibleString(String) Structure(List[MmsData]) }` — MMS typed data element (`Boolean`, `Integer`, `Unsigned`, `Float32`, `VisibleString`, `Structure`).
+- `pub fun EncodeMmsData(val: MmsData, depth: I64, limits: GridLimits, out: List[U8]) -> Result[Unit,GridError]` — Encodes an `MmsData` value into BER TLV enforcing `maxMmsBerDepth`.
+- `pub fun DecodeMmsData(buf: Slice[U8], offset: I64, depth: I64, limits: GridLimits) -> Result[AnonPos(MmsData,I64),GridError]` — Decodes one `MmsData` BER TLV starting at `offset` enforcing `maxMmsBerDepth`.
+- `pub struct MmsInitiateParams { pub maxPduSize: I64 pub maxServOutstandingCalling: I64 pub maxServOutstandingCalled: I64 pub maxDataNestingLevel: I64 }` — MMS-lite `Initiate` handshake parameters.
+- `pub struct MmsObjectRef { pub domainId: String pub itemId: String }` — MMS domain-specific object reference (`domainId / itemId`, e.g. `LD0` / `MMXU1$MX$TotW$mag$f`).
+- `pub enum MmsPdu { InitiateRequest(MmsInitiateParams) InitiateResponse(MmsInitiateParams) ReadRequest(I64, MmsObjectRef) ReadResponse(I64, MmsData) ConfirmedError(I64, I64) InformationReport(String, MmsData) }` — High-level IEC 61850 MMS-lite PDU.
+- `pub fun EncodeMmsPdu(pdu: MmsPdu, limits: GridLimits, var out: List[U8]) -> Result[Unit,GridError]` — Encodes an `MmsPdu` into definite-length BER TLV bytes appended to `out`.
+- `pub fun TryDecodeMmsPdu(buf: Slice[U8], limits: GridLimits) -> Result[Option[AnonPos(MmsPdu,I64)],GridError]` — Attempts to decode one complete `MmsPdu` from `buf`, returning `(pdu, consumedBytes)` or `.None` on half-packet.
+- `pub struct MmsServerCore { pub initiated: Bool /* private fields */ }` — Sans-IO IEC 61850 MMS-lite substation IED server core.
+- `pub fun MmsServerCore.New() -> MmsServerCore` — Creates a new `MmsServerCore`.
+- `pub fun MmsServerCore.SetItem(self, domainId: String, itemId: String, val: MmsData)` — Sets a logical-device / item value (`domainId + "/" + itemId`).
+- `pub fun MmsServerCore.HandlePdu(var self, pdu: MmsPdu) -> MmsPdu` — Handles an inbound `MmsPdu` and returns the response `MmsPdu`.
+- `pub enum OcppVersion { V16J V201 }` — OCPP protocol revision.
+- `pub fun OcppVersion.Eq(self, other: OcppVersion) -> Bool` — Returns `true` if both OCPP versions match.
+- `pub enum OcppMessage { Call(String, String, json.Value) CallResult(String, json.Value) CallError(String, String, String, json.Value) }` — Decoded OCPP JSON-RPC frame (`2 = CALL`, `3 = CALLRESULT`, `4 = CALLERROR`).
+- `pub fun EncodeOcppMessage(msg: OcppMessage, limits: GridLimits) -> Result[String,GridError]` — Encodes an `OcppMessage` into compact JSON-RPC array syntax.
+- `pub fun DecodeOcppMessage(src: String, limits: GridLimits) -> Result[OcppMessage,GridError]` — Parses and validates an OCPP JSON-RPC text frame enforcing `maxOcppMessageBytes` and `maxOcppJsonDepth`.
+- `pub struct OcppChargePoint { pub version: OcppVersion pub chargePointId: String pub registered: Bool pub activeTransactionId: Option[I64] /* private fields */ }` — Sans-IO OCPP Charge Point client tracking registration, pending calls, and active transaction ID.
+- `pub fun OcppChargePoint.New(version: OcppVersion, chargePointId: String) -> OcppChargePoint` — Creates a new `OcppChargePoint`.
+- `pub fun OcppChargePoint.BuildBootNotification(var self, vendor: String, model: String) -> OcppMessage` — Builds a `BootNotification` CALL message.
+- `pub fun OcppChargePoint.BuildHeartbeat(var self) -> OcppMessage` — Builds a `Heartbeat` CALL message.
+- `pub fun OcppChargePoint.BuildAuthorize(var self, idTag: String) -> OcppMessage` — Builds an `Authorize` CALL message for `idTag`.
+- `pub fun OcppChargePoint.BuildStartTransaction(var self, connectorId: I64, idTag: String, meterStartWh: I64) -> OcppMessage` — Builds a `StartTransaction` CALL message.
+- `pub fun OcppChargePoint.BuildMeterValues(var self, connectorId: I64, transactionId: I64, energyWh: I64) -> OcppMessage` — Builds a `MeterValues` CALL message reporting energy in Wh.
+- `pub fun OcppChargePoint.BuildStopTransaction(var self, transactionId: I64, meterStopWh: I64) -> OcppMessage` — Builds a `StopTransaction` CALL message.
+- `pub fun OcppChargePoint.HandleReply(var self, msg: OcppMessage) -> Result[String,GridError]` — Applies an inbound `CALLRESULT` or `CALLERROR` from the Central System.
+- `pub struct OcppCentralSystem { pub allowedTags: List[String] pub nextTxId: I64 pub recordedMeterSamples: I64 pub completedTransactions: I64 }` — Sans-IO OCPP Central System / CSMS handling Charge Point RPC calls.
+- `pub fun OcppCentralSystem.New(allowedTags: List[String]) -> OcppCentralSystem` — Creates a new `OcppCentralSystem` authorizing `allowedTags`.
+- `pub fun OcppCentralSystem.HandleCall(var self, msg: OcppMessage) -> OcppMessage` — Processes an inbound OCPP `CALL` and returns a `CALLRESULT` or `CALLERROR`.
+- `pub fun Iec104Protocol(limits: GridLimits) -> smart_socket.Protocol[Iec104Frame]` — Creates a `smart_socket.Protocol[Iec104Frame]` framing IEC 60870-5-104 APDUs directly on `ReadBuffer`.
+- `pub fun Dlt645Protocol(limits: GridLimits) -> smart_socket.Protocol[Dlt645Frame]` — Creates a `smart_socket.Protocol[Dlt645Frame]` for DL/T 645-2007 over TCP-to-RS485 serial gateways.
+- `pub fun OcppProtocol(limits: GridLimits) -> smart_socket.Protocol[OcppMessage]` — Creates a `smart_socket.Protocol[OcppMessage]` newline-delimited JSON-RPC framing codec on `ReadBuffer`.
+- `pub fun MmsProtocol(limits: GridLimits) -> smart_socket.Protocol[MmsPdu]` — Creates a `smart_socket.Protocol[MmsPdu]` framing IEC 61850 MMS-lite BER/TLV PDUs on `ReadBuffer`.
+- `pub fun EncodeIec104Wire(frame: Iec104Frame, limits: GridLimits) -> Result[List[U8],GridError]` — Encodes an `Iec104Frame` into wire bytes.
+- `pub struct Iec104TcpServer { pub decodeErrorCh: Channel[smart_socket.SocketErrorKind] /* private fields */ }` — IEC 60870-5-104 TCP outstation server backed by `smart_socket.QuickServer[Iec104Frame]`.
+- `pub fun Iec104TcpServer.New(station: Iec104Station, limits: GridLimits) -> Iec104TcpServer` — Creates a new `Iec104TcpServer` hosting `station`.
+- `pub fun Iec104TcpServer.Start(var self, host: String, port: U16) -> Result[U16,GridError]` — Binds and starts listening on `host:port` (pass `0u16` for an ephemeral port).
+- `pub fun Iec104TcpServer.Shutdown(var self)` — Shuts down the IEC 104 TCP server.
+- `pub struct Iec104TcpClient { pub station: Iec104Station /* private fields */ }` — IEC 60870-5-104 TCP client backed by `smart_socket.QuickClient[Iec104Frame]`.
+- `pub fun Iec104TcpClient.New(commonAddr: U16, limits: GridLimits) -> Iec104TcpClient` — Creates a new `Iec104TcpClient`.
+- `pub fun Iec104TcpClient.Connect(var self, addr: String) -> Result[Unit,GridError]` — Connects to `addr` (e.g. `"127.0.0.1:2404"`).
+- `pub fun Iec104TcpClient.SendFrame(self, frame: Iec104Frame) -> Result[Unit,GridError]` — Sends one `Iec104Frame` over the active `smart_socket.Session`.
+- `pub fun Iec104TcpClient.RecvAndProcess(var self, timeoutMs: I64) -> Result[Iec104Frame,GridError]` — Receives one `Iec104Frame` and advances the local `Iec104Station` state machine.
+- `pub fun Iec104TcpClient.Close(var self)` — Closes the client connection.
+
