@@ -1,0 +1,135 @@
+//! Shared error types and anti-bomb resource limits for `power-grid`.
+
+/// Package version matching `lin.toml`.
+pub const VERSION: String = "0.1.0"
+
+/// Classification of a `power-grid` protocol or transport error.
+pub enum GridErrorKind {
+	InvalidConfig
+	InvalidFrame
+	ChecksumMismatch
+	LimitExceeded
+	DecodeError
+	SequenceError
+	ProtocolState
+	NotFound
+	Transport
+}
+
+def GridErrorKind: Eq, ToString {
+	/// Returns `true` if both error kinds match.
+	@NoGC
+	pub fun Eq(self, other: GridErrorKind) -> Bool {
+		match self {
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.InvalidFrame => match other {
+				.InvalidFrame => true
+				_ => false
+			}
+			.ChecksumMismatch => match other {
+				.ChecksumMismatch => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.DecodeError => match other {
+				.DecodeError => true
+				_ => false
+			}
+			.SequenceError => match other {
+				.SequenceError => true
+				_ => false
+			}
+			.ProtocolState => match other {
+				.ProtocolState => true
+				_ => false
+			}
+			.NotFound => match other {
+				.NotFound => true
+				_ => false
+			}
+			.Transport => match other {
+				.Transport => true
+				_ => false
+			}
+		}
+	}
+
+	/// Returns the canonical lowercase label for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.InvalidFrame => "invalid_frame"
+			.ChecksumMismatch => "checksum_mismatch"
+			.LimitExceeded => "limit_exceeded"
+			.DecodeError => "decode_error"
+			.SequenceError => "sequence_error"
+			.ProtocolState => "protocol_state"
+			.NotFound => "not_found"
+			.Transport => "transport"
+		}
+	}
+}
+
+/// Structured error returned across IEC 104, DL/T 645, OCPP, and MMS-lite codecs.
+pub struct GridError {
+	pub kind: GridErrorKind
+	pub message: String
+}
+
+def GridError {
+	/// Creates a `GridError` with `kind` and `message`.
+	pub fun New(kind: GridErrorKind, message: String) -> GridError {
+		GridError{ kind: kind; message: message }
+	}
+}
+
+def GridError: ToString {
+	/// Formats this error as `<kind>: <message>`.
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Resource bounds protecting IEC 104, DL/T 645, OCPP JSON-RPC, and MMS BER decoders.
+pub struct GridLimits {
+	pub maxIec104ApduLen: I64 = 253
+	pub maxDlt645DataLen: I64 = 200
+	pub maxOcppMessageBytes: I64 = 65_536
+	pub maxOcppJsonDepth: I64 = 16
+	pub maxMmsFrameBytes: I64 = 16_384
+	pub maxMmsBerDepth: I64 = 12
+	pub maxCollectionItems: I64 = 256
+}
+
+def GridLimits {
+	/// Returns default safe protocol limits.
+	pub fun Default() -> GridLimits {
+		GridLimits{}
+	}
+
+	/// Validates that all configured limits are strictly positive and within spec bounds.
+	pub fun Validate(self) -> Unit ! GridError {
+		if self.maxIec104ApduLen < 4 || self.maxIec104ApduLen > 253 {
+			return .Err(GridError.New(.InvalidConfig, "maxIec104ApduLen must be in 4..253"))
+		}
+		if self.maxDlt645DataLen <= 0 || self.maxDlt645DataLen > 255 {
+			return .Err(GridError.New(.InvalidConfig, "maxDlt645DataLen must be in 1..255"))
+		}
+		if self.maxOcppMessageBytes < 64 || self.maxOcppJsonDepth <= 0 {
+			return .Err(GridError.New(.InvalidConfig, "invalid OCPP limits"))
+		}
+		if self.maxMmsFrameBytes < 16 || self.maxMmsBerDepth <= 0 || self.maxMmsBerDepth > 64 {
+			return .Err(GridError.New(.InvalidConfig, "invalid MMS BER limits"))
+		}
+		if self.maxCollectionItems <= 0 {
+			return .Err(GridError.New(.InvalidConfig, "maxCollectionItems must be > 0"))
+		}
+		.Ok(.())
+	}
+}

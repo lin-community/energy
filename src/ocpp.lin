@@ -1,0 +1,390 @@
+//! OCPP 1.6J / 2.0.1 JSON-RPC framing (`CALL`/`CALLRESULT`/`CALLERROR`) and ChargePoint/CentralSystem state machines.
+
+import std.json
+
+/// OCPP protocol revision.
+pub enum OcppVersion {
+	V16J
+	V201
+}
+
+def OcppVersion: Eq {
+	/// Returns `true` if both OCPP versions match.
+	@NoGC
+	pub fun Eq(self, other: OcppVersion) -> Bool {
+		match self {
+			.V16J => match other {
+				.V16J => true
+				_ => false
+			}
+			.V201 => match other {
+				.V201 => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Decoded OCPP JSON-RPC frame (`2 = CALL`, `3 = CALLRESULT`, `4 = CALLERROR`).
+pub enum OcppMessage {
+	Call(String, String, json.Value) // (uniqueId, action, payload)
+	CallResult(String, json.Value) // (uniqueId, payload)
+	CallError(String, String, String, json.Value) // (uniqueId, errorCode, errorDescription, errorDetails)
+}
+
+/// Encodes an `OcppMessage` into compact JSON-RPC array syntax.
+pub fun EncodeOcppMessage(msg: OcppMessage, limits: GridLimits) -> String ! GridError {
+	try limits.Validate()
+	let arr = List[json.Value].New()
+	match msg {
+		.Call(uid, action, payload) => {
+			arr.Push(.Int(2))
+			arr.Push(.Str(uid))
+			arr.Push(.Str(action))
+			arr.Push(payload)
+		}
+		.CallResult(uid, payload) => {
+			arr.Push(.Int(3))
+			arr.Push(.Str(uid))
+			arr.Push(payload)
+		}
+		.CallError(uid, code, desc, details) => {
+			arr.Push(.Int(4))
+			arr.Push(.Str(uid))
+			arr.Push(.Str(code))
+			arr.Push(.Str(desc))
+			arr.Push(details)
+		}
+	}
+	let encoded = json.Value.Arr(arr).Stringify()
+	if encoded.Len() > limits.maxOcppMessageBytes {
+		return .Err(GridError.New(.LimitExceeded, "encoded OCPP JSON exceeds maxOcppMessageBytes"))
+	}
+	.Ok(encoded)
+}
+
+/// Parses and validates an OCPP JSON-RPC text frame enforcing `maxOcppMessageBytes` and `maxOcppJsonDepth`.
+pub fun DecodeOcppMessage(src: String, limits: GridLimits) -> OcppMessage ! GridError {
+	try limits.Validate()
+	if src.Len() > limits.maxOcppMessageBytes {
+		return .Err(GridError.New(.LimitExceeded, "OCPP JSON frame exceeds maxOcppMessageBytes"))
+	}
+	var cfg = json.ParseConfig.Default()
+	cfg.maxDepth = limits.maxOcppJsonDepth
+	let root = match json.ParseWith(src, cfg) {
+		.Ok(v) => v
+		.Err(e) => return .Err(GridError.New(.DecodeError, "invalid OCPP JSON: " + e.message))
+	}
+	let items = match root.AsArr() {
+		.Some(a) => a
+		.None => return .Err(GridError.New(.InvalidFrame, "OCPP frame must be a JSON array"))
+	}
+	if items.Len() < 3 {
+		return .Err(GridError.New(.InvalidFrame, "OCPP JSON array must have >= 3 elements"))
+	}
+	let msgTypeId = match items[0].AsInt() {
+		.Some(n) => n
+		.None => return .Err(GridError.New(.InvalidFrame, "OCPP MessageTypeId must be integer 2, 3, or 4"))
+	}
+	let uid = match items[1].AsStr() {
+		.Some(s) => s
+		.None => return .Err(GridError.New(.InvalidFrame, "OCPP UniqueId must be a string"))
+	}
+	if uid.Len() == 0 {
+		return .Err(GridError.New(.InvalidFrame, "OCPP UniqueId must not be empty"))
+	}
+	if msgTypeId == 2 {
+		if items.Len() != 4 {
+			return .Err(GridError.New(.InvalidFrame, "OCPP CALL must have exactly 4 elements"))
+		}
+		let action = match items[2].AsStr() {
+			.Some(s) => s
+			.None => return .Err(GridError.New(.InvalidFrame, "OCPP CALL Action must be a string"))
+		}
+		match items[3].AsObj() {
+			.Some(_) => {}
+			.None => return .Err(GridError.New(.InvalidFrame, "OCPP CALL Payload must be a JSON object"))
+		}
+		return .Ok(.Call(uid, action, items[3]))
+	}
+	if msgTypeId == 3 {
+		if items.Len() != 3 {
+			return .Err(GridError.New(.InvalidFrame, "OCPP CALLRESULT must have exactly 3 elements"))
+		}
+		match items[2].AsObj() {
+			.Some(_) => {}
+			.None => return .Err(GridError.New(.InvalidFrame, "OCPP CALLRESULT Payload must be a JSON object"))
+		}
+		return .Ok(.CallResult(uid, items[2]))
+	}
+	if msgTypeId == 4 {
+		if items.Len() != 5 {
+			return .Err(GridError.New(.InvalidFrame, "OCPP CALLERROR must have exactly 5 elements"))
+		}
+		let errCode = match items[2].AsStr() {
+			.Some(s) => s
+			.None => return .Err(GridError.New(.InvalidFrame, "OCPP CALLERROR ErrorCode must be a string"))
+		}
+		let errDesc = match items[3].AsStr() {
+			.Some(s) => s
+			.None => return .Err(GridError.New(.InvalidFrame, "OCPP CALLERROR ErrorDescription must be a string"))
+		}
+		return .Ok(.CallError(uid, errCode, errDesc, items[4]))
+	}
+	.Err(GridError.New(.InvalidFrame, "unsupported OCPP MessageTypeId: " + msgTypeId.ToString()))
+}
+
+/// Sans-IO OCPP Charge Point client tracking registration, pending calls, and active transaction ID.
+pub struct OcppChargePoint {
+	pub version: OcppVersion
+	pub chargePointId: String
+	pub registered: Bool
+	pub activeTransactionId: ?I64
+	nextCallId: I64
+	pendingActions: Map[String, String]
+}
+
+def OcppChargePoint {
+	/// Creates a new `OcppChargePoint`.
+	pub fun New(version: OcppVersion, chargePointId: String) -> OcppChargePoint {
+		OcppChargePoint{
+			version: version
+			chargePointId: chargePointId
+			registered: false
+			activeTransactionId: .None
+			nextCallId: 1
+			pendingActions: Map[String, String].New()
+		}
+	}
+
+	fun AllocUid(var self, action: String) -> String {
+		let uid = "cp-" + self.nextCallId.ToString()
+		self.nextCallId += 1
+		self.pendingActions.Set(uid, action)
+		uid
+	}
+
+	/// Builds a `BootNotification` CALL message.
+	pub fun BuildBootNotification(var self, vendor: String, model: String) -> OcppMessage {
+		let uid = self.AllocUid("BootNotification")
+		let obj = Map[String, json.Value].New()
+		if self.version == .V16J {
+			obj.Set("chargePointVendor", .Str(vendor))
+			obj.Set("chargePointModel", .Str(model))
+		} else {
+			let station = Map[String, json.Value].New()
+			station.Set("vendorName", .Str(vendor))
+			station.Set("model", .Str(model))
+			obj.Set("chargingStation", .Obj(station))
+			obj.Set("reason", .Str("PowerUp"))
+		}
+		.Call(uid, "BootNotification", .Obj(obj))
+	}
+
+	/// Builds a `Heartbeat` CALL message.
+	pub fun BuildHeartbeat(var self) -> OcppMessage {
+		let uid = self.AllocUid("Heartbeat")
+		.Call(uid, "Heartbeat", .Obj(Map[String, json.Value].New()))
+	}
+
+	/// Builds an `Authorize` CALL message for `idTag`.
+	pub fun BuildAuthorize(var self, idTag: String) -> OcppMessage {
+		let uid = self.AllocUid("Authorize")
+		let obj = Map[String, json.Value].New()
+		if self.version == .V16J {
+			obj.Set("idTag", .Str(idTag))
+		} else {
+			let tok = Map[String, json.Value].New()
+			tok.Set("idToken", .Str(idTag))
+			tok.Set("type", .Str("ISO14443"))
+			obj.Set("idToken", .Obj(tok))
+		}
+		.Call(uid, "Authorize", .Obj(obj))
+	}
+
+	/// Builds a `StartTransaction` CALL message.
+	pub fun BuildStartTransaction(var self, connectorId: I64, idTag: String, meterStartWh: I64) -> OcppMessage {
+		let uid = self.AllocUid("StartTransaction")
+		let obj = Map[String, json.Value].New()
+		obj.Set("connectorId", .Int(connectorId))
+		obj.Set("idTag", .Str(idTag))
+		obj.Set("meterStart", .Int(meterStartWh))
+		obj.Set("timestamp", .Str("2026-12-29T00:00:00Z"))
+		.Call(uid, "StartTransaction", .Obj(obj))
+	}
+
+	/// Builds a `MeterValues` CALL message reporting energy in Wh.
+	pub fun BuildMeterValues(var self, connectorId: I64, transactionId: I64, energyWh: I64) -> OcppMessage {
+		let uid = self.AllocUid("MeterValues")
+		let sample = Map[String, json.Value].New()
+		sample.Set("value", .Str(energyWh.ToString()))
+		sample.Set("measurand", .Str("Energy.Active.Import.Register"))
+		sample.Set("unit", .Str("Wh"))
+		let mv = Map[String, json.Value].New()
+		mv.Set("timestamp", .Str("2026-12-29T00:05:00Z"))
+		mv.Set("sampledValue", .Arr([.Obj(sample)]))
+		let obj = Map[String, json.Value].New()
+		obj.Set("connectorId", .Int(connectorId))
+		obj.Set("transactionId", .Int(transactionId))
+		obj.Set("meterValue", .Arr([.Obj(mv)]))
+		.Call(uid, "MeterValues", .Obj(obj))
+	}
+
+	/// Builds a `StopTransaction` CALL message.
+	pub fun BuildStopTransaction(var self, transactionId: I64, meterStopWh: I64) -> OcppMessage {
+		let uid = self.AllocUid("StopTransaction")
+		let obj = Map[String, json.Value].New()
+		obj.Set("transactionId", .Int(transactionId))
+		obj.Set("meterStop", .Int(meterStopWh))
+		obj.Set("timestamp", .Str("2026-12-29T00:10:00Z"))
+		.Call(uid, "StopTransaction", .Obj(obj))
+	}
+
+	/// Applies an inbound `CALLRESULT` or `CALLERROR` from the Central System.
+	pub fun HandleReply(var self, msg: OcppMessage) -> String ! GridError {
+		match msg {
+			.CallResult(uid, payload) => {
+				let action = match self.pendingActions.Get(uid) {
+					.Some(a) => a
+					.None => return .Err(GridError.New(.ProtocolState, "unknown OCPP UniqueId: " + uid))
+				}
+				_ = self.pendingActions.Delete(uid)
+				if action == "BootNotification" {
+					if payload.GetStr("status") == .Some("Accepted") {
+						self.registered = true
+					}
+				} else if action == "StartTransaction" {
+					match payload.GetInt("transactionId") {
+						.Some(txId) => {
+							self.activeTransactionId = .Some(txId)
+						}
+						.None => {}
+					}
+				} else if action == "StopTransaction" {
+					self.activeTransactionId = .None
+				}
+				.Ok(action)
+			}
+			.CallError(uid, code, desc, _) => {
+				_ = self.pendingActions.Delete(uid)
+				.Err(GridError.New(.ProtocolState, "OCPP CALLERROR " + code + ": " + desc))
+			}
+			.Call(_, _, _) => .Err(GridError.New(.InvalidFrame, "expected CALLRESULT or CALLERROR"))
+		}
+	}
+}
+
+/// Sans-IO OCPP Central System / CSMS handling Charge Point RPC calls.
+pub struct OcppCentralSystem {
+	pub allowedTags: List[String]
+	pub nextTxId: I64
+	pub recordedMeterSamples: I64
+	pub completedTransactions: I64
+}
+
+def OcppCentralSystem {
+	/// Creates a new `OcppCentralSystem` authorizing `allowedTags`.
+	pub fun New(allowedTags: List[String]) -> OcppCentralSystem {
+		OcppCentralSystem{
+			allowedTags: allowedTags
+			nextTxId: 1001
+			recordedMeterSamples: 0
+			completedTransactions: 0
+		}
+	}
+
+	fun IsTagAllowed(self, tag: String) -> Bool {
+		var i: I64 = 0
+		for i < self.allowedTags.Len() {
+			if self.allowedTags[i] == tag {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Processes an inbound OCPP `CALL` and returns a `CALLRESULT` or `CALLERROR`.
+	pub fun HandleCall(var self, msg: OcppMessage) -> OcppMessage {
+		match msg {
+			.Call(uid, action, payload) => {
+				if action == "BootNotification" {
+					let resp = Map[String, json.Value].New()
+					resp.Set("currentTime", .Str("2026-12-29T00:00:00Z"))
+					resp.Set("interval", .Int(300))
+					resp.Set("status", .Str("Accepted"))
+					return .CallResult(uid, .Obj(resp))
+				}
+				if action == "Heartbeat" {
+					let resp = Map[String, json.Value].New()
+					resp.Set("currentTime", .Str("2026-12-29T00:01:00Z"))
+					return .CallResult(uid, .Obj(resp))
+				}
+				if action == "Authorize" {
+					let tag = match payload.GetStr("idTag") {
+						.Some(s) => s
+						.None => match payload.GetObj("idToken") {
+							.Some(tokObj) => match tokObj.Get("idToken") {
+								.Some(v) => match v.AsStr() {
+									.Some(s2) => s2
+									.None => ""
+								}
+								.None => ""
+							}
+							.None => ""
+						}
+					}
+					let status = if self.IsTagAllowed(tag) {
+						"Accepted"
+					} else {
+						"Invalid"
+					}
+					let info = Map[String, json.Value].New()
+					info.Set("status", .Str(status))
+					let resp = Map[String, json.Value].New()
+					resp.Set("idTagInfo", .Obj(info))
+					return .CallResult(uid, .Obj(resp))
+				}
+				if action == "StartTransaction" {
+					let tag = match payload.GetStr("idTag") {
+						.Some(s) => s
+						.None => ""
+					}
+					let ok = self.IsTagAllowed(tag)
+					let txId = if ok {
+						let id = self.nextTxId
+						self.nextTxId += 1
+						id
+					} else {
+						0
+					}
+					let info = Map[String, json.Value].New()
+					info.Set("status", .Str(if ok { "Accepted" } else { "Blocked" }))
+					let resp = Map[String, json.Value].New()
+					resp.Set("transactionId", .Int(txId))
+					resp.Set("idTagInfo", .Obj(info))
+					return .CallResult(uid, .Obj(resp))
+				}
+				if action == "MeterValues" {
+					self.recordedMeterSamples += 1
+					return .CallResult(uid, .Obj(Map[String, json.Value].New()))
+				}
+				if action == "StopTransaction" {
+					self.completedTransactions += 1
+					let info = Map[String, json.Value].New()
+					info.Set("status", .Str("Accepted"))
+					let resp = Map[String, json.Value].New()
+					resp.Set("idTagInfo", .Obj(info))
+					return .CallResult(uid, .Obj(resp))
+				}
+				.CallError(
+					uid,
+					"NotImplemented",
+					"unsupported OCPP action: " + action,
+					.Obj(Map[String, json.Value].New()),
+				)
+			}
+			_ => .CallError("0", "FormationViolation", "expected CALL frame", .Obj(Map[String, json.Value].New()))
+		}
+	}
+}

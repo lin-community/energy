@@ -1,0 +1,51 @@
+//! Quick microbenchmarks for IEC 104, DL/T 645-2007, OCPP JSON-RPC, and IEC 61850 MMS-lite codecs.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchIec104ApduDecode(b: ^testing.Bench) {
+	let limits = GridLimits.Default()
+	let asdu = Iec104Asdu{
+		typeId: ASDU_M_ME_NC_1
+		cot: COT_SPONTANEOUS
+		commonAddr: 1u16
+		objects: [Iec104InfoObject{ ioa: 2001u32; value: .MeasuredFloat(230.5f32, 0u8) }]
+	}
+	var wire = List[U8].WithCapacity(32)
+	_ = EncodeIec104Frame(.IFrame(10u16, 4u16, asdu), limits, var wire)
+	let slice = wire.AsSlice()
+	b.SetBytes(slice.Len())
+	b.Iter { =>
+		match TryDecodeIec104Frame(slice, limits) {
+			.Ok(opt) => match opt {
+				.Some(pair) => b.Keep(pair.1)
+				.None => b.Keep(0)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchDlt645FrameDecode(b: ^testing.Bench) {
+	let limits = GridLimits.Default()
+	let addr: Array[U8, 6] = match ParseDlt645Address("123456789012") {
+		.Ok(a) => a
+		.Err(_) => Array.Zero()
+	}
+	var wire = List[U8].WithCapacity(24)
+	_ = EncodeDlt645Frame(BuildDlt645ReadRequest(addr, DI_TOTAL_ACTIVE_ENERGY), false, limits, var wire)
+	let slice = wire.AsSlice()
+	b.SetBytes(slice.Len())
+	b.Iter { =>
+		match TryDecodeDlt645Frame(slice, limits) {
+			.Ok(opt) => match opt {
+				.Some(pair) => b.Keep(pair.1)
+				.None => b.Keep(0)
+			}
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}

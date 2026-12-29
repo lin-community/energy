@@ -1,0 +1,200 @@
+//! Loopback TCP E2E tests for IEC 104, DL/T 645-2007, OCPP, and IEC 61850 MMS-lite over `smart-socket`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.net
+import std.testing
+
+@Test
+fun TestIec104LoopbackE2EAndMalformedFuzz(t: ^testing.Test) {
+	let limits = GridLimits.Default()
+	let srvStation = Iec104Station.NewServer(1u16)
+	srvStation.AddTelemetryPoint(Iec104InfoObject{ ioa: 1001u32; value: .SinglePoint(true, 0u8) })
+	srvStation.AddTelemetryPoint(Iec104InfoObject{ ioa: 2001u32; value: .MeasuredFloat(110.5f32, 0u8) })
+
+	var server = Iec104TcpServer.New(srvStation, limits)
+	let port = t.AssertOk(server.Start("127.0.0.1", 0u16))
+	let addr = "127.0.0.1:" + port.ToString()
+
+	var client = Iec104TcpClient.New(1u16, limits)
+	_ = t.AssertOk(client.Connect(addr))
+
+	// STARTDT act -> con
+	_ = t.AssertOk(client.SendFrame(client.station.BuildStartDt()))
+	match t.AssertOk(client.RecvAndProcess(3_000)) {
+		.UFrame(cmd) => t.Equal(cmd, .StartDtCon)
+		_ => t.Fail("expected StartDtCon")
+	}
+
+	// General Interrogation -> ActivationCon + 2 telemetry points + ActivationTerm
+	_ = t.AssertOk(client.SendFrame(t.AssertOk(client.station.BuildGeneralInterrogation())))
+	var got: I64 = 0
+	for got < 4 {
+		_ = t.AssertOk(client.RecvAndProcess(3_000))
+		got += 1
+	}
+	t.Equal(client.station.receivedAsdus.Len(), 4)
+	t.Equal(client.station.receivedAsdus[0].cot, COT_ACTIVATION_CON)
+	t.Equal(client.station.receivedAsdus[3].cot, COT_ACTIVATION_TERM)
+
+	// Send S-frame supervisory ack + TESTFR heartbeat + STOPDT
+	_ = t.AssertOk(client.SendFrame(client.station.BuildSupervisoryAck()))
+	_ = t.AssertOk(client.SendFrame(client.station.BuildTestFr()))
+	match t.AssertOk(client.RecvAndProcess(3_000)) {
+		.UFrame(cmd) => t.Equal(cmd, .TestFrCon)
+		_ => t.Fail("expected TestFrCon")
+	}
+	_ = t.AssertOk(client.SendFrame(client.station.BuildStopDt()))
+	match t.AssertOk(client.RecvAndProcess(3_000)) {
+		.UFrame(cmd) => t.Equal(cmd, .StopDtCon)
+		_ => t.Fail("expected StopDtCon")
+	}
+
+	// Adversarial malformed IEC 104 frame triggers DecodeError cleanly
+	var raw = t.AssertOk(net.TcpStream.Connect(t.AssertSome(net.SocketAddr.Parse(addr))))
+	let badBytes: Array[U8, 4] = [0x11u8, 0x04u8, 0x07u8, 0x00u8]
+	_ = t.AssertOk(raw.Write(badBytes.AsSlice()))
+	match server.decodeErrorCh.RecvTimeoutMs(2_000) {
+		.Ok(k) => t.Equal(k, .Protocol)
+		_ => t.Fail("expected DecodeError(.Protocol) on bad IEC 104 frame")
+	}
+	raw.Close()
+
+	client.Close()
+	server.Shutdown()
+}
+
+@Test
+fun TestDlt645OcppAndMmsLoopbackE2E(t: ^testing.Test) {
+	let limits = GridLimits.Default()
+
+	// 1. DL/T 645-2007 over smart-socket TCP gateway
+	let addrBytes = t.AssertOk(ParseDlt645Address("000000001234"))
+	let meter = Dlt645MeterCore.New(addrBytes)
+	meter.SetRegister(DI_TOTAL_ACTIVE_ENERGY, t.AssertOk(EncodeBcdLe(98_765, 4)).AsSlice())
+	let dltProto = Dlt645Protocol(limits)
+	let dltEnc = dltProto.encode
+	let dltSrvProc = smart_socket.MessageProcessor[Dlt645Frame].FromHandler { sess, req =>
+		match meter.HandleFrame(req) {
+			.Ok(resp) => {
+				var out = List[U8].WithCapacity(32)
+				_ = dltEnc(resp, var out)
+				_ = sess.Write(out.AsSlice())
+			}
+			.Err(_) => {}
+		}
+	}
+	var dltSrv = smart_socket.QuickServer[Dlt645Frame].New(dltProto, dltSrvProc)
+	_ = t.AssertOk(dltSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(dltSrv.Start())
+	let dltRx = Channel[Dlt645Frame].New(4)
+	var dltCli = smart_socket.QuickClient[Dlt645Frame].New(
+		dltProto,
+		smart_socket.MessageProcessor[Dlt645Frame].FromHandler { _s, f =>
+			_ = dltRx.TrySend(f)
+		},
+	)
+	let dltSess = t.AssertOk(dltCli.Connect("127.0.0.1:" + dltSrv.Port().ToString()))
+	var dltWire = List[U8].New()
+	_ = t.AssertOk(EncodeDlt645Frame(BuildDlt645ReadRequest(addrBytes, DI_TOTAL_ACTIVE_ENERGY), true, limits, var dltWire))
+	_ = t.AssertOk(dltSess.Write(dltWire.AsSlice()))
+	match dltRx.RecvTimeoutMs(3_000) {
+		.Ok(resp) => {
+			let kwh = t.AssertOk(DecodeBcdEnergyKwh(resp.data.AsSlice()[4..8]))
+			t.Assert(kwh > 987.64 && kwh < 987.66)
+		}
+		_ => t.Fail("missing DL/T 645 reply")
+	}
+	dltCli.Close()
+	dltSrv.Shutdown()
+
+	// 2. OCPP 1.6J JSON-RPC over smart-socket TCP
+	let csmsMu = Mutex[OcppCentralSystem].New(OcppCentralSystem.New(["EV-TAG-9"]))
+	let ocppProto = OcppProtocol(limits)
+	let ocppEnc = ocppProto.encode
+	var ocppSrv = smart_socket.QuickServer[OcppMessage].New(
+		ocppProto,
+		smart_socket.MessageProcessor[OcppMessage].FromHandler { sess, msg =>
+			let reply = csmsMu.With(c => (*c).HandleCall(msg))
+			var out = List[U8].New()
+			_ = ocppEnc(reply, var out)
+			_ = sess.Write(out.AsSlice())
+		},
+	)
+	_ = t.AssertOk(ocppSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(ocppSrv.Start())
+	let ocppRx = Channel[OcppMessage].New(8)
+	var ocppCli = smart_socket.QuickClient[OcppMessage].New(
+		ocppProto,
+		smart_socket.MessageProcessor[OcppMessage].FromHandler { _s, m =>
+			_ = ocppRx.TrySend(m)
+		},
+	)
+	let ocppSess = t.AssertOk(ocppCli.Connect("127.0.0.1:" + ocppSrv.Port().ToString()))
+	var cp = OcppChargePoint.New(.V16J, "CP-LOOP")
+	var out1 = List[U8].New()
+	_ = t.AssertOk(ocppEnc(cp.BuildBootNotification("Lin", "FastDC"), var out1))
+	_ = t.AssertOk(ocppSess.Write(out1.AsSlice()))
+	match ocppRx.RecvTimeoutMs(3_000) {
+		.Ok(r) => t.Equal(t.AssertOk(cp.HandleReply(r)), "BootNotification")
+		_ => t.Fail("missing OCPP BootNotification reply")
+	}
+	t.Assert(cp.registered)
+	ocppCli.Close()
+	ocppSrv.Shutdown()
+
+	// 3. IEC 61850 MMS-lite BER/TLV over smart-socket TCP
+	let mmsCore = MmsServerCore.New()
+	mmsCore.SetItem("SUB1", "XCBR1$ST$Pos$stVal", .Boolean(true))
+	let mmsMu = Mutex[MmsServerCore].New(mmsCore)
+	let mmsProto = MmsProtocol(limits)
+	let mmsEnc = mmsProto.encode
+	var mmsSrv = smart_socket.QuickServer[MmsPdu].New(
+		mmsProto,
+		smart_socket.MessageProcessor[MmsPdu].FromHandler { sess, req =>
+			let reply = mmsMu.With(m => (*m).HandlePdu(req))
+			var out = List[U8].New()
+			_ = mmsEnc(reply, var out)
+			_ = sess.Write(out.AsSlice())
+		},
+	)
+	_ = t.AssertOk(mmsSrv.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(mmsSrv.Start())
+	let mmsRx = Channel[MmsPdu].New(8)
+	var mmsCli = smart_socket.QuickClient[MmsPdu].New(
+		mmsProto,
+		smart_socket.MessageProcessor[MmsPdu].FromHandler { _s, p =>
+			_ = mmsRx.TrySend(p)
+		},
+	)
+	let mmsSess = t.AssertOk(mmsCli.Connect("127.0.0.1:" + mmsSrv.Port().ToString()))
+	var m1 = List[U8].New()
+	_ = t.AssertOk(mmsEnc(.InitiateRequest(MmsInitiateParams{}), var m1))
+	_ = t.AssertOk(mmsSess.Write(m1.AsSlice()))
+	match mmsRx.RecvTimeoutMs(3_000) {
+		.Ok(p) => match p {
+			.InitiateResponse(_) => {}
+			_ => t.Fail("expected InitiateResponse")
+		}
+		_ => t.Fail("missing MMS InitiateResponse")
+	}
+	var m2 = List[U8].New()
+	_ = t.AssertOk(mmsEnc(.ReadRequest(1, MmsObjectRef{ domainId: "SUB1"; itemId: "XCBR1$ST$Pos$stVal" }), var m2))
+	_ = t.AssertOk(mmsSess.Write(m2.AsSlice()))
+	match mmsRx.RecvTimeoutMs(3_000) {
+		.Ok(p) => match p {
+			.ReadResponse(invId, val) => {
+				t.Equal(invId, 1)
+				match val {
+					.Boolean(b) => t.Assert(b)
+					_ => t.Fail("expected Boolean MMS value")
+				}
+			}
+			_ => t.Fail("expected ReadResponse")
+		}
+		_ => t.Fail("missing MMS ReadResponse")
+	}
+	mmsCli.Close()
+	mmsSrv.Shutdown()
+}

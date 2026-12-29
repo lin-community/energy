@@ -1,0 +1,446 @@
+//! IEC 61850 MMS-lite BER/TLV framing (`Initiate`, `Read`, `InformationReport`) and Sans-IO server core.
+
+import bytes
+
+/// MMS-lite outer context-specific BER tags (ISO 9506).
+pub const MMS_TAG_CONFIRMED_REQ: U8 = 0xA0u8
+pub const MMS_TAG_CONFIRMED_RESP: U8 = 0xA1u8
+pub const MMS_TAG_CONFIRMED_ERR: U8 = 0xA2u8
+pub const MMS_TAG_UNCONFIRMED: U8 = 0xA3u8
+pub const MMS_TAG_INITIATE_REQ: U8 = 0xA8u8
+pub const MMS_TAG_INITIATE_RESP: U8 = 0xA9u8
+
+/// MMS-lite inner service tags.
+pub const MMS_SVC_READ: U8 = 0xA4u8
+pub const MMS_SVC_INFO_REPORT: U8 = 0xA0u8
+
+/// A decoded BER TLV node.
+pub struct BerTlv {
+	pub tag: U8
+	pub value: List[U8]
+}
+
+/// Encodes a definite-length BER TLV into `out`.
+pub fun EncodeBerTlv(tag: U8, value: Slice[U8], out: List[U8]) -> Unit ! GridError {
+	let n = value.Len()
+	out.Push(tag)
+	if n < 128 {
+		out.Push(n as U8)
+	} else if n < 256 {
+		out.Push(0x81u8)
+		out.Push(n as U8)
+	} else if n < 65_536 {
+		out.Push(0x82u8)
+		out.Push(((n >> 8) & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	} else {
+		return .Err(GridError.New(.LimitExceeded, "MMS BER TLV length exceeds 65535"))
+	}
+	if n > 0 {
+		out.AppendSlice(value)
+	}
+	.Ok(.())
+}
+
+/// Probes the total byte length of one definite-length BER TLV in `buf`, or `.None` if incomplete.
+pub fun PeekBerLength(buf: Slice[U8], limits: GridLimits) -> ?struct(I64, I64) ! GridError {
+	try limits.Validate()
+	if buf.Len() < 2 {
+		return .Ok(.None)
+	}
+	let lenByte = buf[1]
+	if (lenByte & 0x80u8) == 0u8 {
+		let vLen = lenByte as I64
+		let total = 2 + vLen
+		if total > limits.maxMmsFrameBytes {
+			return .Err(GridError.New(.LimitExceeded, "MMS BER frame exceeds maxMmsFrameBytes"))
+		}
+		if buf.Len() < total {
+			return .Ok(.None)
+		}
+		return .Ok(.Some(.(2, total)))
+	}
+	let numOctets = (lenByte & 0x7Fu8) as I64
+	if numOctets == 0 {
+		return .Err(GridError.New(.InvalidFrame, "MMS indefinite BER length is forbidden"))
+	}
+	if numOctets > 3 {
+		return .Err(GridError.New(.LimitExceeded, "MMS BER length octet count > 3"))
+	}
+	let hdrLen = 2 + numOctets
+	if buf.Len() < hdrLen {
+		return .Ok(.None)
+	}
+	var vLen: I64 = 0
+	var i: I64 = 0
+	for i < numOctets {
+		vLen = (vLen << 8) | (buf[2 + i] as I64)
+		i += 1
+	}
+	let total = hdrLen + vLen
+	if total > limits.maxMmsFrameBytes {
+		return .Err(GridError.New(.LimitExceeded, "MMS BER frame exceeds maxMmsFrameBytes"))
+	}
+	if buf.Len() < total {
+		return .Ok(.None)
+	}
+	.Ok(.Some(.(hdrLen, total)))
+}
+
+/// Decodes one definite-length BER TLV at `offset`, returning `(tlv, nextOffset)`.
+pub fun DecodeBerTlv(buf: Slice[U8], offset: I64, limits: GridLimits) -> struct(BerTlv, I64) ! GridError {
+	if offset < 0 || offset >= buf.Len() {
+		return .Err(GridError.New(.DecodeError, "BER TLV offset out of bounds"))
+	}
+	let slice = buf[offset..buf.Len()]
+	match try PeekBerLength(slice, limits) {
+		.None => .Err(GridError.New(.DecodeError, "truncated BER TLV"))
+		.Some(pair) => {
+			let vStart = pair.0
+			let total = pair.1
+			let val = List[U8].WithCapacity(total - vStart)
+			if total > vStart {
+				val.AppendSlice(slice[vStart..total])
+			}
+			.Ok(.(BerTlv{ tag: slice[0]; value: val }, offset + total))
+		}
+	}
+}
+
+fun EncodeBerInt(v: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(4)
+	if v >= -128 && v <= 127 {
+		out.Push((v & 0xFF) as U8)
+		return out
+	}
+	if v >= -32_768 && v <= 32_767 {
+		out.Push(((v >> 8) & 0xFF) as U8)
+		out.Push((v & 0xFF) as U8)
+		return out
+	}
+	bytes.AppendU32Be(out, v as U32)
+	out
+}
+
+fun DecodeBerInt(raw: Slice[U8]) -> I64 ! GridError {
+	if raw.Len() == 0 || raw.Len() > 8 {
+		return .Err(GridError.New(.DecodeError, "invalid BER integer length"))
+	}
+	var acc: I64 = if (raw[0] & 0x80u8) != 0u8 { -1 } else { 0 }
+	var i: I64 = 0
+	for i < raw.Len() {
+		acc = (acc << 8) | (raw[i] as I64)
+		i += 1
+	}
+	.Ok(acc)
+}
+
+/// MMS typed data element (`Boolean`, `Integer`, `Unsigned`, `Float32`, `VisibleString`, `Structure`).
+pub enum MmsData {
+	Boolean(Bool)
+	Integer(I64)
+	Unsigned(U64)
+	Float32(F32)
+	VisibleString(String)
+	Structure(List[MmsData])
+}
+
+/// Encodes an `MmsData` value into BER TLV enforcing `maxMmsBerDepth`.
+pub fun EncodeMmsData(val: MmsData, depth: I64, limits: GridLimits, out: List[U8]) -> Unit ! GridError {
+	if depth > limits.maxMmsBerDepth {
+		return .Err(GridError.New(.LimitExceeded, "MMS data nesting exceeds maxMmsBerDepth"))
+	}
+	match val {
+		.Boolean(b) => {
+			let raw: Array[U8, 1] = [if b { 1u8 } else { 0u8 }]
+			try EncodeBerTlv(0x83u8, raw.AsSlice(), out)
+		}
+		.Integer(n) => {
+			let raw = EncodeBerInt(n)
+			try EncodeBerTlv(0x85u8, raw.AsSlice(), out)
+		}
+		.Unsigned(u) => {
+			let raw = EncodeBerInt(u as I64)
+			try EncodeBerTlv(0x86u8, raw.AsSlice(), out)
+		}
+		.Float32(f) => {
+			// IEC 61850 MMS floating-point: 1-byte exponent width (8) + 4-byte IEEE-754 big-endian
+			let raw = List[U8].WithCapacity(5)
+			raw.Push(8u8)
+			bytes.AppendU32Be(raw, f.ToBits())
+			try EncodeBerTlv(0x87u8, raw.AsSlice(), out)
+		}
+		.VisibleString(s) => {
+			try EncodeBerTlv(0x8Au8, s.Bytes(), out)
+		}
+		.Structure(items) => {
+			if items.Len() > limits.maxCollectionItems {
+				return .Err(GridError.New(.LimitExceeded, "MMS structure exceeds maxCollectionItems"))
+			}
+			let body = List[U8].New()
+			var i: I64 = 0
+			for i < items.Len() {
+				try EncodeMmsData(items[i], depth + 1, limits, body)
+				i += 1
+			}
+			try EncodeBerTlv(0xA2u8, body.AsSlice(), out)
+		}
+	}
+	.Ok(.())
+}
+
+/// Decodes one `MmsData` BER TLV starting at `offset` enforcing `maxMmsBerDepth`.
+pub fun DecodeMmsData(buf: Slice[U8], offset: I64, depth: I64, limits: GridLimits) -> struct(MmsData, I64) ! GridError {
+	if depth > limits.maxMmsBerDepth {
+		return .Err(GridError.New(.LimitExceeded, "MMS data nesting exceeds maxMmsBerDepth"))
+	}
+	let pair = try DecodeBerTlv(buf, offset, limits)
+	let tlv = pair.0
+	let nextOff = pair.1
+	if tlv.tag == 0x83u8 {
+		if tlv.value.Len() != 1 {
+			return .Err(GridError.New(.DecodeError, "MMS Boolean must be 1 byte"))
+		}
+		return .Ok(.(.Boolean(tlv.value[0] != 0u8), nextOff))
+	}
+	if tlv.tag == 0x85u8 {
+		return .Ok(.(.Integer(try DecodeBerInt(tlv.value.AsSlice())), nextOff))
+	}
+	if tlv.tag == 0x86u8 {
+		let n = try DecodeBerInt(tlv.value.AsSlice())
+		return .Ok(.(.Unsigned(n as U64), nextOff))
+	}
+	if tlv.tag == 0x87u8 {
+		if tlv.value.Len() != 5 || tlv.value[0] != 8u8 {
+			return .Err(GridError.New(.DecodeError, "MMS Float32 must be 5 bytes with exponent width 8"))
+		}
+		let bits = match bytes.ReadU32BeSlice(tlv.value.AsSlice(), 1) {
+			.Ok(v) => v
+			.Err(_) => return .Err(GridError.New(.DecodeError, "bad MMS Float32 bits"))
+		}
+		return .Ok(.(.Float32(F32.FromBits(bits)), nextOff))
+	}
+	if tlv.tag == 0x8Au8 {
+		return .Ok(.(.VisibleString(String.FromBytes(tlv.value.AsSlice())), nextOff))
+	}
+	if tlv.tag == 0xA2u8 {
+		let items = List[MmsData].New()
+		var pos: I64 = 0
+		let inner = tlv.value.AsSlice()
+		for pos < inner.Len() {
+			if items.Len() >= limits.maxCollectionItems {
+				return .Err(GridError.New(.LimitExceeded, "MMS structure exceeds maxCollectionItems"))
+			}
+			let sub = try DecodeMmsData(inner, pos, depth + 1, limits)
+			items.Push(sub.0)
+			pos = sub.1
+		}
+		return .Ok(.(.Structure(items), nextOff))
+	}
+	.Err(GridError.New(.DecodeError, "unsupported MMS Data BER tag: " + tlv.tag.ToString()))
+}
+
+/// MMS-lite `Initiate` handshake parameters.
+pub struct MmsInitiateParams {
+	pub maxPduSize: I64 = 65_535
+	pub maxServOutstandingCalling: I64 = 5
+	pub maxServOutstandingCalled: I64 = 5
+	pub maxDataNestingLevel: I64 = 10
+}
+
+/// MMS domain-specific object reference (`domainId / itemId`, e.g. `LD0` / `MMXU1$MX$TotW$mag$f`).
+pub struct MmsObjectRef {
+	pub domainId: String
+	pub itemId: String
+}
+
+/// High-level IEC 61850 MMS-lite PDU.
+pub enum MmsPdu {
+	InitiateRequest(MmsInitiateParams)
+	InitiateResponse(MmsInitiateParams)
+	ReadRequest(I64, MmsObjectRef) // (invokeId, objectRef)
+	ReadResponse(I64, MmsData) // (invokeId, value)
+	ConfirmedError(I64, I64) // (invokeId, serviceErrorCode)
+	InformationReport(String, MmsData) // (reportName, data)
+}
+
+/// Encodes an `MmsPdu` into definite-length BER TLV bytes appended to `out`.
+pub fun EncodeMmsPdu(pdu: MmsPdu, limits: GridLimits, var out: List[U8]) -> Unit ! GridError {
+	try limits.Validate()
+	let body = List[U8].New()
+	var outerTag: U8 = MMS_TAG_INITIATE_REQ
+	match pdu {
+		.InitiateRequest(p) => {
+			outerTag = MMS_TAG_INITIATE_REQ
+			try EncodeBerTlv(0x80u8, EncodeBerInt(p.maxPduSize).AsSlice(), body)
+			try EncodeBerTlv(0x81u8, EncodeBerInt(p.maxServOutstandingCalling).AsSlice(), body)
+			try EncodeBerTlv(0x82u8, EncodeBerInt(p.maxServOutstandingCalled).AsSlice(), body)
+			try EncodeBerTlv(0x83u8, EncodeBerInt(p.maxDataNestingLevel).AsSlice(), body)
+		}
+		.InitiateResponse(p) => {
+			outerTag = MMS_TAG_INITIATE_RESP
+			try EncodeBerTlv(0x80u8, EncodeBerInt(p.maxPduSize).AsSlice(), body)
+			try EncodeBerTlv(0x81u8, EncodeBerInt(p.maxServOutstandingCalling).AsSlice(), body)
+			try EncodeBerTlv(0x82u8, EncodeBerInt(p.maxServOutstandingCalled).AsSlice(), body)
+			try EncodeBerTlv(0x83u8, EncodeBerInt(p.maxDataNestingLevel).AsSlice(), body)
+		}
+		.ReadRequest(invokeId, ref) => {
+			outerTag = MMS_TAG_CONFIRMED_REQ
+			try EncodeBerTlv(0x02u8, EncodeBerInt(invokeId).AsSlice(), body)
+			let readBody = List[U8].New()
+			try EncodeBerTlv(0x1Au8, ref.domainId.Bytes(), readBody)
+			try EncodeBerTlv(0x1Au8, ref.itemId.Bytes(), readBody)
+			try EncodeBerTlv(MMS_SVC_READ, readBody.AsSlice(), body)
+		}
+		.ReadResponse(invokeId, val) => {
+			outerTag = MMS_TAG_CONFIRMED_RESP
+			try EncodeBerTlv(0x02u8, EncodeBerInt(invokeId).AsSlice(), body)
+			let readBody = List[U8].New()
+			try EncodeMmsData(val, 0, limits, readBody)
+			try EncodeBerTlv(MMS_SVC_READ, readBody.AsSlice(), body)
+		}
+		.ConfirmedError(invokeId, errCode) => {
+			outerTag = MMS_TAG_CONFIRMED_ERR
+			try EncodeBerTlv(0x02u8, EncodeBerInt(invokeId).AsSlice(), body)
+			try EncodeBerTlv(0x80u8, EncodeBerInt(errCode).AsSlice(), body)
+		}
+		.InformationReport(reportName, val) => {
+			outerTag = MMS_TAG_UNCONFIRMED
+			let rptBody = List[U8].New()
+			try EncodeBerTlv(0x1Au8, reportName.Bytes(), rptBody)
+			try EncodeMmsData(val, 0, limits, rptBody)
+			try EncodeBerTlv(MMS_SVC_INFO_REPORT, rptBody.AsSlice(), body)
+		}
+	}
+	try EncodeBerTlv(outerTag, body.AsSlice(), out)
+	if out.Len() > limits.maxMmsFrameBytes {
+		return .Err(GridError.New(.LimitExceeded, "encoded MMS PDU exceeds maxMmsFrameBytes"))
+	}
+	.Ok(.())
+}
+
+/// Attempts to decode one complete `MmsPdu` from `buf`, returning `(pdu, consumedBytes)` or `.None` on half-packet.
+pub fun TryDecodeMmsPdu(buf: Slice[U8], limits: GridLimits) -> ?struct(MmsPdu, I64) ! GridError {
+	match try PeekBerLength(buf, limits) {
+		.None => return .Ok(.None)
+		.Some(pair) => {
+			let outer = try DecodeBerTlv(buf[0..pair.1], 0, limits)
+			let tlv = outer.0
+			let inner = tlv.value.AsSlice()
+			if tlv.tag == MMS_TAG_INITIATE_REQ || tlv.tag == MMS_TAG_INITIATE_RESP {
+				var p = MmsInitiateParams{}
+				var pos: I64 = 0
+				for pos < inner.Len() {
+					let f = try DecodeBerTlv(inner, pos, limits)
+					let n = try DecodeBerInt(f.0.value.AsSlice())
+					if f.0.tag == 0x80u8 {
+						p.maxPduSize = n
+					} else if f.0.tag == 0x81u8 {
+						p.maxServOutstandingCalling = n
+					} else if f.0.tag == 0x82u8 {
+						p.maxServOutstandingCalled = n
+					} else if f.0.tag == 0x83u8 {
+						p.maxDataNestingLevel = n
+					}
+					pos = f.1
+				}
+				let pdu: MmsPdu = if tlv.tag == MMS_TAG_INITIATE_REQ {
+					.InitiateRequest(p)
+				} else {
+					.InitiateResponse(p)
+				}
+				return .Ok(.Some(.(pdu, pair.1)))
+			}
+			if tlv.tag == MMS_TAG_CONFIRMED_REQ {
+				let inv = try DecodeBerTlv(inner, 0, limits)
+				let invokeId = try DecodeBerInt(inv.0.value.AsSlice())
+				let svc = try DecodeBerTlv(inner, inv.1, limits)
+				if svc.0.tag != MMS_SVC_READ {
+					return .Err(GridError.New(.DecodeError, "unsupported MMS ConfirmedRequest service tag"))
+				}
+				let sInner = svc.0.value.AsSlice()
+				let dom = try DecodeBerTlv(sInner, 0, limits)
+				let itm = try DecodeBerTlv(sInner, dom.1, limits)
+				return .Ok(.Some(.(.ReadRequest(invokeId, MmsObjectRef{
+					domainId: String.FromBytes(dom.0.value.AsSlice())
+					itemId: String.FromBytes(itm.0.value.AsSlice())
+				}), pair.1)))
+			}
+			if tlv.tag == MMS_TAG_CONFIRMED_RESP {
+				let inv = try DecodeBerTlv(inner, 0, limits)
+				let invokeId = try DecodeBerInt(inv.0.value.AsSlice())
+				let svc = try DecodeBerTlv(inner, inv.1, limits)
+				if svc.0.tag != MMS_SVC_READ {
+					return .Err(GridError.New(.DecodeError, "unsupported MMS ConfirmedResponse service tag"))
+				}
+				let dataRes = try DecodeMmsData(svc.0.value.AsSlice(), 0, 0, limits)
+				return .Ok(.Some(.(.ReadResponse(invokeId, dataRes.0), pair.1)))
+			}
+			if tlv.tag == MMS_TAG_CONFIRMED_ERR {
+				let inv = try DecodeBerTlv(inner, 0, limits)
+				let invokeId = try DecodeBerInt(inv.0.value.AsSlice())
+				let ec = try DecodeBerTlv(inner, inv.1, limits)
+				return .Ok(.Some(.(.ConfirmedError(invokeId, try DecodeBerInt(ec.0.value.AsSlice())), pair.1)))
+			}
+			if tlv.tag == MMS_TAG_UNCONFIRMED {
+				let rpt = try DecodeBerTlv(inner, 0, limits)
+				if rpt.0.tag != MMS_SVC_INFO_REPORT {
+					return .Err(GridError.New(.DecodeError, "unsupported MMS Unconfirmed service tag"))
+				}
+				let rInner = rpt.0.value.AsSlice()
+				let name = try DecodeBerTlv(rInner, 0, limits)
+				let dataRes = try DecodeMmsData(rInner, name.1, 0, limits)
+				return .Ok(.Some(.(.InformationReport(String.FromBytes(name.0.value.AsSlice()), dataRes.0), pair.1)))
+			}
+			.Err(GridError.New(.InvalidFrame, "unsupported MMS outer BER tag: " + tlv.tag.ToString()))
+		}
+	}
+}
+
+/// Sans-IO IEC 61850 MMS-lite substation IED server core.
+pub struct MmsServerCore {
+	pub initiated: Bool
+	items: Map[String, MmsData]
+}
+
+def MmsServerCore {
+	/// Creates a new `MmsServerCore`.
+	pub fun New() -> MmsServerCore {
+		MmsServerCore{ initiated: false; items: Map[String, MmsData].New() }
+	}
+
+	/// Sets a logical-device / item value (`domainId + "/" + itemId`).
+	pub fun SetItem(self, domainId: String, itemId: String, val: MmsData) {
+		self.items.Set(domainId + "/" + itemId, val)
+	}
+
+	/// Handles an inbound `MmsPdu` and returns the response `MmsPdu`.
+	pub fun HandlePdu(var self, pdu: MmsPdu) -> MmsPdu {
+		match pdu {
+			.InitiateRequest(p) => {
+				self.initiated = true
+				let negSize = if p.maxPduSize > 0 && p.maxPduSize < 16_384 {
+					p.maxPduSize
+				} else {
+					16_384
+				}
+				.InitiateResponse(MmsInitiateParams{
+					maxPduSize: negSize
+					maxServOutstandingCalling: p.maxServOutstandingCalling
+					maxServOutstandingCalled: p.maxServOutstandingCalled
+					maxDataNestingLevel: p.maxDataNestingLevel
+				})
+			}
+			.ReadRequest(invokeId, ref) => {
+				if !self.initiated {
+					return .ConfirmedError(invokeId, 1)
+				}
+				match self.items.Get(ref.domainId + "/" + ref.itemId) {
+					.Some(val) => .ReadResponse(invokeId, val)
+					.None => .ConfirmedError(invokeId, 10) // object-non-existent
+				}
+			}
+			_ => .ConfirmedError(0, 2)
+		}
+	}
+}

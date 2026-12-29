@@ -1,0 +1,323 @@
+//! DL/T 645-2007 smart electricity meter framing, BCD address/value codecs, and Sans-IO mock meter.
+
+/// DL/T 645-2007 frame delimiters and control codes.
+pub const DLT645_PREAMBLE: U8 = 0xFEu8
+pub const DLT645_START: U8 = 0x68u8
+pub const DLT645_END: U8 = 0x16u8
+
+pub const DLT645_CTRL_READ_DATA: U8 = 0x11u8
+pub const DLT645_CTRL_READ_DATA_OK: U8 = 0x91u8
+pub const DLT645_CTRL_READ_DATA_ERR: U8 = 0xD1u8
+pub const DLT645_CTRL_READ_ADDR: U8 = 0x13u8
+pub const DLT645_CTRL_WRITE_DATA: U8 = 0x14u8
+pub const DLT645_CTRL_WRITE_DATA_OK: U8 = 0x94u8
+pub const DLT645_CTRL_WRITE_DATA_ERR: U8 = 0xD4u8
+
+/// Well-known DL/T 645-2007 4-byte Data Identifiers (`DI3..DI0` big-endian logical value).
+pub const DI_TOTAL_ACTIVE_ENERGY: U32 = 0x0001_0000u32 // XXXXXX.XX kWh
+pub const DI_PHASE_A_VOLTAGE: U32 = 0x0201_0100u32 // XXX.X V
+pub const DI_PHASE_A_CURRENT: U32 = 0x0202_0100u32 // sXXX.XXX A
+
+/// Decoded DL/T 645-2007 frame with decoded (post `-0x33`) payload bytes.
+pub struct Dlt645Frame {
+	pub address: Array[U8, 6] // Wire order A0..A5 (BCD LSB first)
+	pub control: U8
+	pub data: List[U8] // Unoffset data field (raw wire bytes minus 0x33)
+}
+
+/// Parses a 12-digit ASCII meter address (e.g. `"123456789012"`) into 6-byte wire BCD (`A0..A5`).
+pub fun ParseDlt645Address(digits: String) -> Array[U8, 6] ! GridError {
+	let raw = digits.Bytes()
+	if raw.Len() != 12 {
+		return .Err(GridError.New(.DecodeError, "DL/T 645 address must be exactly 12 decimal digits"))
+	}
+	var out: Array[U8, 6] = Array.Zero()
+	var i: I64 = 0
+	for i < 6 {
+		let hiChar = raw[(5 - i) * 2]
+		let loChar = raw[(5 - i) * 2 + 1]
+		if hiChar < b'0' || hiChar > b'9' || loChar < b'0' || loChar > b'9' {
+			return .Err(GridError.New(.DecodeError, "DL/T 645 address must contain ASCII digits 0-9"))
+		}
+		out[i] = ((hiChar - b'0') << 4u8) | loChar - b'0'
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Formats a 6-byte wire BCD meter address (`A0..A5`) into a 12-digit ASCII string.
+pub fun FormatDlt645Address(addr: Array[U8, 6]) -> String ! GridError {
+	let out = List[U8].WithCapacity(12)
+	var i: I64 = 5
+	for i >= 0 {
+		let b = addr[i]
+		let hi = (b >> 4u8) & 0x0Fu8
+		let lo = b & 0x0Fu8
+		if hi > 9u8 || lo > 9u8 {
+			return .Err(GridError.New(.DecodeError, "invalid BCD nibble in DL/T 645 address"))
+		}
+		out.Push(b'0' + hi)
+		out.Push(b'0' + lo)
+		i -= 1
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+/// Computes the DL/T 645-2007 mod-256 CS checksum over `slice`.
+@NoGC
+pub fun ComputeDlt645Checksum(slice: Slice[U8]) -> U8 {
+	var sum: U32 = 0u32
+	var i: I64 = 0
+	for i < slice.Len() {
+		sum += slice[i] as U32
+		i += 1
+	}
+	(sum & 0xFFu32) as U8
+}
+
+/// Encodes a 4-byte Data Identifier (`DI3..DI0`) into wire order (`DI0, DI1, DI2, DI3`).
+pub fun AppendDataIdentifier(out: List[U8], di: U32) {
+	out.Push((di & 0xFFu32) as U8)
+	out.Push(((di >> 8u32) & 0xFFu32) as U8)
+	out.Push(((di >> 16u32) & 0xFFu32) as U8)
+	out.Push(((di >> 24u32) & 0xFFu32) as U8)
+}
+
+/// Decodes a 4-byte Data Identifier from wire order (`DI0..DI3`) at `offset`.
+pub fun ReadDataIdentifier(data: Slice[U8], offset: I64) -> U32 ! GridError {
+	if offset < 0 || offset + 4 > data.Len() {
+		return .Err(GridError.New(.DecodeError, "DL/T 645 data shorter than 4-byte DI"))
+	}
+	.Ok((data[offset] as U32) | ((data[offset + 1] as U32) << 8u32) |
+		((data[offset + 2] as U32) << 16u32) | ((data[offset + 3] as U32) << 24u32))
+}
+
+/// Encodes an unsigned integer `val` into `byteCount` little-endian BCD bytes (2 digits per byte).
+pub fun EncodeBcdLe(val: I64, byteCount: I64) -> List[U8] ! GridError {
+	if val < 0 || byteCount <= 0 || byteCount > 8 {
+		return .Err(GridError.New(.InvalidFrame, "invalid BCD encoding arguments"))
+	}
+	let out = List[U8].WithCapacity(byteCount)
+	var rem = val
+	var i: I64 = 0
+	for i < byteCount {
+		let d0 = (rem % 10) as U8
+		rem /= 10
+		let d1 = (rem % 10) as U8
+		rem /= 10
+		out.Push((d1 << 4u8) | d0)
+		i += 1
+	}
+	if rem != 0 {
+		return .Err(GridError.New(.InvalidFrame, "value overflows BCD byte width"))
+	}
+	.Ok(out)
+}
+
+/// Decodes `raw` little-endian BCD bytes into an unsigned integer.
+pub fun DecodeBcdLe(raw: Slice[U8]) -> I64 ! GridError {
+	if raw.Len() == 0 || raw.Len() > 8 {
+		return .Err(GridError.New(.DecodeError, "invalid BCD byte length"))
+	}
+	var acc: I64 = 0
+	var i = raw.Len() - 1
+	for i >= 0 {
+		let hi = (raw[i] >> 4u8) & 0x0Fu8
+		let lo = raw[i] & 0x0Fu8
+		if hi > 9u8 || lo > 9u8 {
+			return .Err(GridError.New(.DecodeError, "non-BCD nibble in DL/T 645 value"))
+		}
+		acc = acc * 100 + hi as I64 * 10 + lo as I64
+		i -= 1
+	}
+	.Ok(acc)
+}
+
+/// Decodes a 4-byte BCD energy reading (`XXXXXX.XX kWh`) as `F64`.
+pub fun DecodeBcdEnergyKwh(raw: Slice[U8]) -> F64 ! GridError {
+	if raw.Len() != 4 {
+		return .Err(GridError.New(.DecodeError, "energy BCD requires 4 bytes"))
+	}
+	let hundredths = try DecodeBcdLe(raw)
+	.Ok(hundredths as F64 / 100.0)
+}
+
+/// Decodes a 2-byte BCD voltage reading (`XXX.X V`) as `F64`.
+pub fun DecodeBcdVoltageV(raw: Slice[U8]) -> F64 ! GridError {
+	if raw.Len() != 2 {
+		return .Err(GridError.New(.DecodeError, "voltage BCD requires 2 bytes"))
+	}
+	let tenths = try DecodeBcdLe(raw)
+	.Ok(tenths as F64 / 10.0)
+}
+
+/// Decodes a 3-byte signed BCD current reading (`sXXX.XXX A`, MSB bit 7 = negative) as `F64`.
+pub fun DecodeBcdCurrentA(raw: Slice[U8]) -> F64 ! GridError {
+	if raw.Len() != 3 {
+		return .Err(GridError.New(.DecodeError, "current BCD requires 3 bytes"))
+	}
+	let neg = (raw[2] & 0x80u8) != 0u8
+	let clean: Array[U8, 3] = [raw[0], raw[1], raw[2] & 0x7Fu8]
+	let milli = try DecodeBcdLe(clean.AsSlice())
+	let v = milli as F64 / 1000.0
+	.Ok(if neg { -v } else { v })
+}
+
+/// Encodes a `Dlt645Frame` onto the wire (applying `+0x33` offset, mod-256 CS checksum, and `0x16` terminator).
+pub fun EncodeDlt645Frame(
+	frame: Dlt645Frame,
+	withPreamble: Bool,
+	limits: GridLimits,
+	var out: List[U8],
+) -> Unit ! GridError {
+	try limits.Validate()
+	if frame.data.Len() > limits.maxDlt645DataLen {
+		return .Err(GridError.New(.LimitExceeded, "DL/T 645 data exceeds maxDlt645DataLen"))
+	}
+	if withPreamble {
+		out.Push(DLT645_PREAMBLE)
+		out.Push(DLT645_PREAMBLE)
+		out.Push(DLT645_PREAMBLE)
+		out.Push(DLT645_PREAMBLE)
+	}
+	let startIdx = out.Len()
+	out.Push(DLT645_START)
+	out.AppendSlice(frame.address.AsSlice())
+	out.Push(DLT645_START)
+	out.Push(frame.control)
+	out.Push(frame.data.Len() as U8)
+	var i: I64 = 0
+	for i < frame.data.Len() {
+		out.Push((frame.data[i] as U32 + 0x33u32 & 0xFFu32) as U8)
+		i += 1
+	}
+	let cs = ComputeDlt645Checksum(out.AsSlice()[startIdx..out.Len()])
+	out.Push(cs)
+	out.Push(DLT645_END)
+	.Ok(.())
+}
+
+/// Attempts to decode one complete `Dlt645Frame` from `buf` (skipping leading `0xFE` preambles).
+pub fun TryDecodeDlt645Frame(buf: Slice[U8], limits: GridLimits) -> ?struct(Dlt645Frame, I64) ! GridError {
+	try limits.Validate()
+	var start: I64 = 0
+	for start < buf.Len() && buf[start] == DLT645_PREAMBLE {
+		start += 1
+	}
+	let rem = buf.Len() - start
+	if rem == 0 {
+		return .Ok(.None)
+	}
+	if buf[start] != DLT645_START {
+		return .Err(GridError.New(.InvalidFrame, "DL/T 645 missing leading 0x68 delimiter"))
+	}
+	if rem < 12 {
+		return .Ok(.None)
+	}
+	if buf[start + 7] != DLT645_START {
+		return .Err(GridError.New(.InvalidFrame, "DL/T 645 missing second 0x68 delimiter"))
+	}
+	let ctrl = buf[start + 8]
+	let dataLen = buf[start + 9] as I64
+	if dataLen > limits.maxDlt645DataLen {
+		return .Err(GridError.New(.LimitExceeded, "DL/T 645 data length exceeds maxDlt645DataLen"))
+	}
+	let frameLen = 12 + dataLen
+	if rem < frameLen {
+		return .Ok(.None)
+	}
+	let endIdx = start + frameLen
+	if buf[endIdx - 1] != DLT645_END {
+		return .Err(GridError.New(.InvalidFrame, "DL/T 645 missing 0x16 terminator"))
+	}
+	let expectedCs = ComputeDlt645Checksum(buf[start..endIdx - 2])
+	let actualCs = buf[endIdx - 2]
+	if expectedCs != actualCs {
+		return .Err(GridError.New(.ChecksumMismatch, "DL/T 645 CS checksum mismatch"))
+	}
+	var addr: Array[U8, 6] = Array.Zero()
+	var ai: I64 = 0
+	for ai < 6 {
+		addr[ai] = buf[start + 1 + ai]
+		ai += 1
+	}
+	let decodedData = List[U8].WithCapacity(dataLen)
+	var di: I64 = 0
+	for di < dataLen {
+		decodedData.Push((buf[start + 10 + di] as U32 + 256u32 - 0x33u32 & 0xFFu32) as U8)
+		di += 1
+	}
+	.Ok(.Some(.(Dlt645Frame{ address: addr; control: ctrl; data: decodedData }, endIdx)))
+}
+
+/// Builds a DL/T 645-2007 `ReadData` (`0x11`) request frame for `di`.
+pub fun BuildDlt645ReadRequest(addr: Array[U8, 6], di: U32) -> Dlt645Frame {
+	let data = List[U8].WithCapacity(4)
+	AppendDataIdentifier(data, di)
+	Dlt645Frame{ address: addr; control: DLT645_CTRL_READ_DATA; data: data }
+}
+
+/// Sans-IO simulated DL/T 645-2007 smart meter answering Read/Write DI frames.
+pub struct Dlt645MeterCore {
+	pub address: Array[U8, 6]
+	registers: Map[U32, List[U8]]
+}
+
+def Dlt645MeterCore {
+	/// Creates a new `Dlt645MeterCore` with `address`.
+	pub fun New(address: Array[U8, 6]) -> Dlt645MeterCore {
+		Dlt645MeterCore{ address: address; registers: Map[U32, List[U8]].New() }
+	}
+
+	/// Sets the raw BCD register value for Data Identifier `di`.
+	pub fun SetRegister(self, di: U32, value: Slice[U8]) {
+		let copy = List[U8].WithCapacity(value.Len())
+		copy.AppendSlice(value)
+		self.registers.Set(di, copy)
+	}
+
+	/// Handles an inbound DL/T 645 request frame and returns the response frame.
+	pub fun HandleFrame(self, req: Dlt645Frame) -> Dlt645Frame ! GridError {
+		if req.control == DLT645_CTRL_READ_DATA {
+			let di = try ReadDataIdentifier(req.data.AsSlice(), 0)
+			match self.registers.Get(di) {
+				.Some(val) => {
+					let out = List[U8].WithCapacity(4 + val.Len())
+					AppendDataIdentifier(out, di)
+					out.AppendSlice(val.AsSlice())
+					return .Ok(Dlt645Frame{ address: self.address; control: DLT645_CTRL_READ_DATA_OK; data: out })
+				}
+				.None => {
+					let errData = List[U8].WithCapacity(1)
+					errData.Push(0x02u8) // No requested data
+					return .Ok(Dlt645Frame{
+						address: self.address
+						control: DLT645_CTRL_READ_DATA_ERR
+						data: errData
+					})
+				}
+			}
+		}
+		if req.control == DLT645_CTRL_WRITE_DATA {
+			if req.data.Len() < 12 {
+				let errData = List[U8].WithCapacity(1)
+				errData.Push(0x01u8)
+				return .Ok(Dlt645Frame{
+					address: self.address
+					control: DLT645_CTRL_WRITE_DATA_ERR
+					data: errData
+				})
+			}
+			let di = try ReadDataIdentifier(req.data.AsSlice(), 0)
+			// Skip 4-byte password + 4-byte operator code; remaining bytes are new value
+			let newVal = req.data.AsSlice()[12..req.data.Len()]
+			self.SetRegister(di, newVal)
+			return .Ok(Dlt645Frame{
+				address: self.address
+				control: DLT645_CTRL_WRITE_DATA_OK
+				data: List[U8].New()
+			})
+		}
+		.Err(GridError.New(.InvalidFrame, "unsupported DL/T 645 control code"))
+	}
+}

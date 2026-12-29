@@ -1,0 +1,286 @@
+//! `smart-socket` framing adapters for IEC 60870-5-104, DL/T 645-2007, OCPP JSON-RPC, and IEC 61850 MMS-lite.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+
+fun ToSocketError(e: GridError) -> smart_socket.SocketError {
+	let kind: smart_socket.SocketErrorKind = if e.kind == .LimitExceeded {
+		.LimitExceeded
+	} else {
+		.Protocol
+	}
+	smart_socket.SocketError.New(kind, e.message)
+}
+
+/// Creates a `smart_socket.Protocol[Iec104Frame]` framing IEC 60870-5-104 APDUs directly on `ReadBuffer`.
+pub fun Iec104Protocol(limits: GridLimits) -> smart_socket.Protocol[Iec104Frame] {
+	smart_socket.Protocol[Iec104Frame]{
+		decode: (var buf) => {
+			match TryDecodeIec104Frame(buf.ReadableSlice(), limits) {
+				.Ok(opt) => match opt {
+					.None => .Ok(.None)
+					.Some(pair) => {
+						buf.Consume(pair.1)
+						.Ok(.Some(pair.0))
+					}
+				}
+				.Err(e) => .Err(ToSocketError(e))
+			}
+		}
+		encode: (frame, var out) => {
+			match EncodeIec104Frame(frame, limits, var out) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ToSocketError(e))
+			}
+		}
+	}
+}
+
+/// Creates a `smart_socket.Protocol[Dlt645Frame]` for DL/T 645-2007 over TCP-to-RS485 serial gateways.
+pub fun Dlt645Protocol(limits: GridLimits) -> smart_socket.Protocol[Dlt645Frame] {
+	smart_socket.Protocol[Dlt645Frame]{
+		decode: (var buf) => {
+			match TryDecodeDlt645Frame(buf.ReadableSlice(), limits) {
+				.Ok(opt) => match opt {
+					.None => .Ok(.None)
+					.Some(pair) => {
+						buf.Consume(pair.1)
+						.Ok(.Some(pair.0))
+					}
+				}
+				.Err(e) => .Err(ToSocketError(e))
+			}
+		}
+		encode: (frame, var out) => {
+			match EncodeDlt645Frame(frame, false, limits, var out) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ToSocketError(e))
+			}
+		}
+	}
+}
+
+/// Creates a `smart_socket.Protocol[OcppMessage]` newline-delimited JSON-RPC framing codec on `ReadBuffer`.
+pub fun OcppProtocol(limits: GridLimits) -> smart_socket.Protocol[OcppMessage] {
+	smart_socket.Protocol[OcppMessage]{
+		decode: (var buf) => {
+			match buf.FindByte(b'\n') {
+				.None => {
+					if buf.ReadableLen() > limits.maxOcppMessageBytes + 1 {
+						return .Err(smart_socket.SocketError.New(.LimitExceeded, "unterminated OCPP frame exceeds limit"))
+					}
+					.Ok(.None)
+				}
+				.Some(nlIdx) => {
+					let lineLen = if nlIdx > 0 {
+						match buf.PeekByte(nlIdx - 1) {
+							.Some(prev) => if prev == b'\r' { nlIdx - 1 } else { nlIdx }
+							.None => nlIdx
+						}
+					} else {
+						0
+					}
+					let lineBytes = buf.ReadableSlice()[0..lineLen]
+					if !smart_socket.IsValidUtf8Bytes(lineBytes) {
+						return .Err(smart_socket.SocketError.New(.Protocol, "invalid UTF-8 in OCPP frame"))
+					}
+					let text = String.FromBytes(lineBytes)
+					buf.Consume(nlIdx + 1)
+					match DecodeOcppMessage(text, limits) {
+						.Ok(msg) => .Ok(.Some(msg))
+						.Err(e) => .Err(ToSocketError(e))
+					}
+				}
+			}
+		}
+		encode: (msg, var out) => {
+			match EncodeOcppMessage(msg, limits) {
+				.Ok(txt) => {
+					let raw = txt.Bytes()
+					out.Reserve(raw.Len() + 1)
+					out.AppendSlice(raw)
+					out.Push(b'\n')
+					.Ok(.())
+				}
+				.Err(e) => .Err(ToSocketError(e))
+			}
+		}
+	}
+}
+
+/// Creates a `smart_socket.Protocol[MmsPdu]` framing IEC 61850 MMS-lite BER/TLV PDUs on `ReadBuffer`.
+pub fun MmsProtocol(limits: GridLimits) -> smart_socket.Protocol[MmsPdu] {
+	smart_socket.Protocol[MmsPdu]{
+		decode: (var buf) => {
+			match TryDecodeMmsPdu(buf.ReadableSlice(), limits) {
+				.Ok(opt) => match opt {
+					.None => .Ok(.None)
+					.Some(pair) => {
+						buf.Consume(pair.1)
+						.Ok(.Some(pair.0))
+					}
+				}
+				.Err(e) => .Err(ToSocketError(e))
+			}
+		}
+		encode: (pdu, var out) => {
+			match EncodeMmsPdu(pdu, limits, var out) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(ToSocketError(e))
+			}
+		}
+	}
+}
+
+/// Encodes an `Iec104Frame` into wire bytes.
+pub fun EncodeIec104Wire(frame: Iec104Frame, limits: GridLimits) -> List[U8] ! GridError {
+	var out = List[U8].WithCapacity(32)
+	try EncodeIec104Frame(frame, limits, var out)
+	.Ok(out)
+}
+
+/// IEC 60870-5-104 TCP outstation server backed by `smart_socket.QuickServer[Iec104Frame]`.
+pub struct Iec104TcpServer {
+	server: smart_socket.QuickServer[Iec104Frame]
+	station: Mutex[Iec104Station]
+	limits: GridLimits
+	pub decodeErrorCh: Channel[smart_socket.SocketErrorKind]
+}
+
+def Iec104TcpServer {
+	/// Creates a new `Iec104TcpServer` hosting `station`.
+	pub fun New(station: Iec104Station, limits: GridLimits) -> Iec104TcpServer {
+		let mu = Mutex[Iec104Station].New(station)
+		let errCh = Channel[smart_socket.SocketErrorKind].New(16)
+		let proto = Iec104Protocol(limits)
+		let proc = smart_socket.MessageProcessor[Iec104Frame]{
+			process: (sess, frame) => {
+				let replies = mu.With(s => (*s).HandleFrame(frame))
+				match replies {
+					.Ok(frames) => {
+						var i: I64 = 0
+						for i < frames.Len() {
+							match EncodeIec104Wire(frames[i], limits) {
+								.Ok(wire) => {
+									_ = sess.Write(wire.AsSlice())
+								}
+								.Err(_) => {
+									sess.Close(true)
+									break
+								}
+							}
+							i += 1
+						}
+					}
+					.Err(_) => {
+						sess.Close(true)
+					}
+				}
+			}
+			onStateEvent: (_s, ev) => {
+				match ev {
+					.DecodeError(e) => {
+						_ = errCh.TrySend(e.kind)
+					}
+					_ => {}
+				}
+			}
+		}
+		Iec104TcpServer{
+			server: smart_socket.QuickServer[Iec104Frame].New(proto, proc)
+			station: mu
+			limits: limits
+			decodeErrorCh: errCh
+		}
+	}
+
+	/// Binds and starts listening on `host:port` (pass `0u16` for an ephemeral port).
+	pub fun Start(var self, host: String, port: U16) -> U16 ! GridError {
+		match self.server.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GridError.New(.Transport, e.message))
+		}
+		match self.server.Start() {
+			.Ok(_) => .Ok(self.server.Port())
+			.Err(e) => .Err(GridError.New(.Transport, e.message))
+		}
+	}
+
+	/// Shuts down the IEC 104 TCP server.
+	pub fun Shutdown(var self) {
+		self.server.Shutdown()
+	}
+}
+
+/// IEC 60870-5-104 TCP client backed by `smart_socket.QuickClient[Iec104Frame]`.
+pub struct Iec104TcpClient {
+	client: smart_socket.QuickClient[Iec104Frame]
+	session: ?smart_socket.Session
+	rxCh: Channel[Iec104Frame]
+	pub station: Iec104Station
+	limits: GridLimits
+}
+
+def Iec104TcpClient {
+	/// Creates a new `Iec104TcpClient`.
+	pub fun New(commonAddr: U16, limits: GridLimits) -> Iec104TcpClient {
+		let rxCh = Channel[Iec104Frame].New(64)
+		let proto = Iec104Protocol(limits)
+		let proc = smart_socket.MessageProcessor[Iec104Frame].FromHandler { _s, frame =>
+			_ = rxCh.TrySend(frame)
+		}
+		Iec104TcpClient{
+			client: smart_socket.QuickClient[Iec104Frame].New(proto, proc)
+			session: .None
+			rxCh: rxCh
+			station: Iec104Station.NewClient(commonAddr)
+			limits: limits
+		}
+	}
+
+	/// Connects to `addr` (e.g. `"127.0.0.1:2404"`).
+	pub fun Connect(var self, addr: String) -> Unit ! GridError {
+		match self.client.Connect(addr) {
+			.Ok(s) => {
+				self.session = .Some(s)
+				.Ok(.())
+			}
+			.Err(e) => .Err(GridError.New(.Transport, e.message))
+		}
+	}
+
+	/// Sends one `Iec104Frame` over the active `smart_socket.Session`.
+	pub fun SendFrame(self, frame: Iec104Frame) -> Unit ! GridError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(GridError.New(.Transport, "IEC 104 client not connected"))
+		}
+		let wire = try EncodeIec104Wire(frame, self.limits)
+		match sess.Write(wire.AsSlice()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(GridError.New(.Transport, e.message))
+		}
+	}
+
+	/// Receives one `Iec104Frame` and advances the local `Iec104Station` state machine.
+	pub fun RecvAndProcess(var self, timeoutMs: I64) -> Iec104Frame ! GridError {
+		let frame = match self.rxCh.RecvTimeoutMs(timeoutMs) {
+			.Ok(f) => f
+			_ => return .Err(GridError.New(.Transport, "timed out waiting for IEC 104 frame"))
+		}
+		let autoReplies = try self.station.HandleFrame(frame)
+		var i: I64 = 0
+		for i < autoReplies.Len() {
+			try self.SendFrame(autoReplies[i])
+			i += 1
+		}
+		.Ok(frame)
+	}
+
+	/// Closes the client connection.
+	pub fun Close(var self) {
+		self.client.Close()
+		self.session = .None
+	}
+}

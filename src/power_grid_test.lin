@@ -1,0 +1,251 @@
+//! Sans-IO unit tests and adversarial malformed-frame tests for `power-grid`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestIec104ApciAsduCp56TimeAndWindowWraparound(t: ^testing.Test) {
+	let limits = GridLimits.Default()
+	let ts = Cp56Time2a{
+		milliseconds: 45_250u16
+		minute: 31u8
+		hour: 14u8
+		summerTime: true
+		dayOfMonth: 29u8
+		dayOfWeek: 2u8
+		month: 12u8
+		year: 26u8
+	}
+	let tsBuf = List[U8].New()
+	_ = t.AssertOk(ts.EncodeInto(tsBuf))
+	t.Equal(tsBuf.Len(), 7)
+	t.Equal(t.AssertOk(Cp56Time2a.Decode(tsBuf.AsSlice(), 0)), ts)
+
+	// Verify mod-32768 sequence wrap-around arithmetic
+	t.Equal(NextSeq15(32_767u16), 0u16)
+	t.Equal(SeqDiff15(2u16, 32_766u16), 4)
+
+	// Encode/decode multi-object sequential M_ME_NC_1 + M_SP_TB_1 + M_ME_TF_1
+	let asdu = Iec104Asdu{
+		typeId: ASDU_M_ME_TF_1
+		cot: COT_SPONTANEOUS
+		commonAddr: 1u16
+		objects: [Iec104InfoObject{ ioa: 4001u32; value: .MeasuredFloatTime(230.45f32, 0u8, ts) }]
+	}
+	var wire = List[U8].New()
+	_ = t.AssertOk(EncodeIec104Frame(.IFrame(32_767u16, 5u16, asdu), limits, var wire))
+	let dec = t.AssertSome(t.AssertOk(TryDecodeIec104Frame(wire.AsSlice(), limits)))
+	t.Equal(dec.1, wire.Len())
+	match dec.0 {
+		.IFrame(ns, nr, a) => {
+			t.Equal(ns, 32_767u16)
+			t.Equal(nr, 5u16)
+			t.Equal(a.typeId, ASDU_M_ME_TF_1)
+			t.Equal(a.objects[0].ioa, 4001u32)
+			match a.objects[0].value {
+				.MeasuredFloatTime(f, _, decodedTs) => {
+					t.Assert(f > 230.4f32 && f < 230.5f32)
+					t.Equal(decodedTs, ts)
+				}
+				_ => t.Fail("expected MeasuredFloatTime")
+			}
+		}
+		_ => t.Fail("expected IFrame")
+	}
+
+	// Client/Server Sans-IO STARTDT -> General Interrogation -> telemetry -> S-frame ack -> STOPDT
+	var client = Iec104Station.NewClient(1u16)
+	var server = Iec104Station.NewServer(1u16)
+	server.AddTelemetryPoint(Iec104InfoObject{ ioa: 100u32; value: .SinglePoint(true, 0u8) })
+	server.AddTelemetryPoint(Iec104InfoObject{ ioa: 200u32; value: .MeasuredScaled(1250i16, 0u8) })
+	server.AddTelemetryPoint(Iec104InfoObject{ ioa: 300u32; value: .DoublePoint(2u8, 0u8) })
+
+	let startCon = t.AssertOk(server.HandleFrame(client.BuildStartDt()))
+	_ = t.AssertOk(client.HandleFrame(startCon[0]))
+	t.Assert(client.dtActive && server.dtActive)
+
+	let giFrame = t.AssertOk(client.BuildGeneralInterrogation())
+	let giReplies = t.AssertOk(server.HandleFrame(giFrame))
+	// ActivationCon + 3 telemetry points + ActivationTerm = 5 I-frames
+	t.Equal(giReplies.Len(), 5)
+	var i: I64 = 0
+	for i < giReplies.Len() {
+		_ = t.AssertOk(client.HandleFrame(giReplies[i]))
+		i += 1
+	}
+	t.Equal(client.vR, 5u16)
+	t.Equal(client.receivedAsdus.Len(), 5)
+	_ = t.AssertOk(server.HandleFrame(client.BuildSupervisoryAck()))
+	t.Equal(server.InFlightCount(), 0)
+}
+
+@Test
+fun TestDlt645FramingBcdOffsetAndChecksum(t: ^testing.Test) {
+	let limits = GridLimits.Default()
+	let addr = t.AssertOk(ParseDlt645Address("123456789012"))
+	t.Equal(addr[0], 0x12u8)
+	t.Equal(addr[5], 0x12u8)
+	t.Equal(t.AssertOk(FormatDlt645Address(addr)), "123456789012")
+
+	// Set up mock smart meter with energy (1234.56 kWh), voltage (220.5 V), signed current (-12.345 A)
+	let meter = Dlt645MeterCore.New(addr)
+	meter.SetRegister(DI_TOTAL_ACTIVE_ENERGY, t.AssertOk(EncodeBcdLe(123_456, 4)).AsSlice())
+	meter.SetRegister(DI_PHASE_A_VOLTAGE, t.AssertOk(EncodeBcdLe(2_205, 2)).AsSlice())
+	let negCurrent = t.AssertOk(EncodeBcdLe(12_345, 3))
+	negCurrent[2] = negCurrent[2] | 0x80u8
+	meter.SetRegister(DI_PHASE_A_CURRENT, negCurrent.AsSlice())
+
+	// Encode with 4x 0xFE wakeup preamble and decode
+	let req = BuildDlt645ReadRequest(addr, DI_TOTAL_ACTIVE_ENERGY)
+	var wire = List[U8].New()
+	_ = t.AssertOk(EncodeDlt645Frame(req, true, limits, var wire))
+	t.Equal(wire[0], 0xFEu8)
+	// Verify +0x33 offset applied on wire for DI0 (0x00 + 0x33 = 0x33)
+	t.Equal(wire[4 + 10], 0x33u8)
+
+	let decReq = t.AssertSome(t.AssertOk(TryDecodeDlt645Frame(wire.AsSlice(), limits))).0
+	let resp = t.AssertOk(meter.HandleFrame(decReq))
+	t.Equal(resp.control, DLT645_CTRL_READ_DATA_OK)
+	let energy = t.AssertOk(DecodeBcdEnergyKwh(resp.data.AsSlice()[4..8]))
+	t.Assert(energy > 1234.55 && energy < 1234.57)
+
+	// Voltage & negative current read
+	let vResp = t.AssertOk(meter.HandleFrame(BuildDlt645ReadRequest(addr, DI_PHASE_A_VOLTAGE)))
+	let volts = t.AssertOk(DecodeBcdVoltageV(vResp.data.AsSlice()[4..6]))
+	t.Assert(volts > 220.4 && volts < 220.6)
+
+	let cResp = t.AssertOk(meter.HandleFrame(BuildDlt645ReadRequest(addr, DI_PHASE_A_CURRENT)))
+	let amps = t.AssertOk(DecodeBcdCurrentA(cResp.data.AsSlice()[4..7]))
+	t.Assert(amps < -12.34 && amps > -12.35)
+
+	// Corrupt CS checksum must fail with ChecksumMismatch
+	wire[wire.Len() - 2] = wire[wire.Len() - 2] ^ 0xFFu8
+	match TryDecodeDlt645Frame(wire.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .ChecksumMismatch)
+		.Ok(_) => t.Fail("expected ChecksumMismatch on corrupted DL/T 645 frame")
+	}
+}
+
+@Test
+fun TestOcppStateMachineAndMmsLiteBer(t: ^testing.Test) {
+	let limits = GridLimits.Default()
+
+	// OCPP 1.6J full flow
+	var cp = OcppChargePoint.New(.V16J, "CP-01")
+	var csms = OcppCentralSystem.New(["RFID-ALPHA"])
+
+	let bootTxt = t.AssertOk(EncodeOcppMessage(cp.BuildBootNotification("LinEnergy", "DC-120kW"), limits))
+	let bootReply = csms.HandleCall(t.AssertOk(DecodeOcppMessage(bootTxt, limits)))
+	t.Equal(t.AssertOk(cp.HandleReply(bootReply)), "BootNotification")
+	t.Assert(cp.registered)
+
+	let hbReply = csms.HandleCall(cp.BuildHeartbeat())
+	t.Equal(t.AssertOk(cp.HandleReply(hbReply)), "Heartbeat")
+
+	let authReply = csms.HandleCall(cp.BuildAuthorize("RFID-ALPHA"))
+	t.Equal(t.AssertOk(cp.HandleReply(authReply)), "Authorize")
+
+	let startReply = csms.HandleCall(cp.BuildStartTransaction(1, "RFID-ALPHA", 10_000))
+	t.Equal(t.AssertOk(cp.HandleReply(startReply)), "StartTransaction")
+	let txId = t.AssertSome(cp.activeTransactionId)
+	t.Equal(txId, 1001)
+
+	let mvReply = csms.HandleCall(cp.BuildMeterValues(1, txId, 12_500))
+	t.Equal(t.AssertOk(cp.HandleReply(mvReply)), "MeterValues")
+	t.Equal(csms.recordedMeterSamples, 1)
+
+	let stopReply = csms.HandleCall(cp.BuildStopTransaction(txId, 15_000))
+	t.Equal(t.AssertOk(cp.HandleReply(stopReply)), "StopTransaction")
+	t.Equal(csms.completedTransactions, 1)
+
+	// OCPP 2.0.1 BootNotification encoding check
+	var cp201 = OcppChargePoint.New(.V201, "CP-201")
+	let boot201 = t.AssertOk(EncodeOcppMessage(cp201.BuildBootNotification("LinEnergy", "HPC-350"), limits))
+	t.Assert(boot201.Contains("chargingStation"))
+
+	// IEC 61850 MMS-lite Initiate -> Read -> InformationReport
+	var mmsSrv = MmsServerCore.New()
+	mmsSrv.SetItem("LD0", "MMXU1$MX$TotW$mag$f", .Float32(485.25f32))
+
+	var initWire = List[U8].New()
+	_ = t.AssertOk(EncodeMmsPdu(.InitiateRequest(MmsInitiateParams{ maxPduSize: 8_192 }), limits, var initWire))
+	let decInit = t.AssertSome(t.AssertOk(TryDecodeMmsPdu(initWire.AsSlice(), limits))).0
+	match mmsSrv.HandlePdu(decInit) {
+		.InitiateResponse(p) => t.Equal(p.maxPduSize, 8_192)
+		_ => t.Fail("expected InitiateResponse")
+	}
+
+	var readWire = List[U8].New()
+	_ = t.AssertOk(EncodeMmsPdu(.ReadRequest(7, MmsObjectRef{ domainId: "LD0"; itemId: "MMXU1$MX$TotW$mag$f" }), limits, var readWire))
+	let decRead = t.AssertSome(t.AssertOk(TryDecodeMmsPdu(readWire.AsSlice(), limits))).0
+	match mmsSrv.HandlePdu(decRead) {
+		.ReadResponse(invId, val) => {
+			t.Equal(invId, 7)
+			match val {
+				.Float32(f) => t.Assert(f > 485.2f32 && f < 485.3f32)
+				_ => t.Fail("expected Float32 MMS response")
+			}
+		}
+		_ => t.Fail("expected ReadResponse")
+	}
+
+	var rptWire = List[U8].New()
+	_ = t.AssertOk(EncodeMmsPdu(.InformationReport("RPT_BREAKER", .Boolean(true)), limits, var rptWire))
+	match t.AssertSome(t.AssertOk(TryDecodeMmsPdu(rptWire.AsSlice(), limits))).0 {
+		.InformationReport(name, val) => {
+			t.Equal(name, "RPT_BREAKER")
+			match val {
+				.Boolean(b) => t.Assert(b)
+				_ => t.Fail("expected Boolean report")
+			}
+		}
+		_ => t.Fail("expected InformationReport")
+	}
+}
+
+@Test
+fun TestAdversarialMalformedFramesAcrossAllSubProtocols(t: ^testing.Test) {
+	let limits = GridLimits{
+		maxIec104ApduLen: 253
+		maxDlt645DataLen: 64
+		maxOcppMessageBytes: 256
+		maxOcppJsonDepth: 4
+		maxMmsFrameBytes: 512
+		maxMmsBerDepth: 4
+		maxCollectionItems: 16
+	}
+
+	// 1. IEC 104 bad start byte & short APDU len
+	let bad104: Array[U8, 6] = [0x99u8, 4u8, 7u8, 0u8, 0u8, 0u8]
+	match TryDecodeIec104Frame(bad104.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame on IEC 104 bad start")
+	}
+	let short104: Array[U8, 4] = [0x68u8, 2u8, 0u8, 0u8]
+	match TryDecodeIec104Frame(short104.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame on IEC 104 len < 4")
+	}
+
+	// 2. OCPP deep JSON nesting bomb (> maxOcppJsonDepth = 4)
+	let deepJson = #"[2,"1","Boot",{"a":{"b":{"c":{"d":{"e":1}}}}}]"#
+	match DecodeOcppMessage(deepJson, limits) {
+		.Err(e) => t.Equal(e.kind, .DecodeError)
+		.Ok(_) => t.Fail("expected DecodeError on deep OCPP JSON")
+	}
+
+	// 3. MMS indefinite BER length (0x80) forbidden
+	let indefBer: Array[U8, 4] = [0xA8u8, 0x80u8, 0x00u8, 0x00u8]
+	match TryDecodeMmsPdu(indefBer.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .InvalidFrame)
+		.Ok(_) => t.Fail("expected InvalidFrame on indefinite MMS BER length")
+	}
+
+	// 4. MMS BER length bomb (> maxMmsFrameBytes)
+	let hugeBer: Array[U8, 4] = [0xA8u8, 0x82u8, 0x40u8, 0x00u8]
+	match TryDecodeMmsPdu(hugeBer.AsSlice(), limits) {
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded on huge MMS BER length")
+	}
+}

@@ -1,0 +1,741 @@
+//! IEC 60870-5-104 APCI, ASDU, CP56Time2a timestamp codec, and Sans-IO Client/Server state machine.
+
+import bytes
+
+/// IEC 104 APCI start byte (`0x68`).
+pub const IEC104_START_BYTE: U8 = 0x68u8
+
+/// IEC 104 15-bit sequence number modulus (`32768`).
+pub const IEC104_SEQ_MOD: U16 = 32_768u16
+
+/// Standard IEC 60870-5-104 ASDU Type IDs.
+pub const ASDU_M_SP_NA_1: U8 = 1u8 // Single-point information
+pub const ASDU_M_DP_NA_1: U8 = 3u8 // Double-point information
+pub const ASDU_M_ME_NB_1: U8 = 11u8 // Measured value, scaled
+pub const ASDU_M_ME_NC_1: U8 = 13u8 // Measured value, short float
+pub const ASDU_M_SP_TB_1: U8 = 30u8 // Single-point information with CP56Time2a
+pub const ASDU_M_ME_TF_1: U8 = 36u8 // Measured value, short float with CP56Time2a
+pub const ASDU_C_SC_NA_1: U8 = 45u8 // Single command
+pub const ASDU_C_DC_NA_1: U8 = 46u8 // Double command
+pub const ASDU_C_IC_NA_1: U8 = 100u8 // General interrogation command
+
+/// Standard Causes of Transmission (`COT`).
+pub const COT_PERIODIC: U8 = 1u8
+pub const COT_BACKGROUND: U8 = 2u8
+pub const COT_SPONTANEOUS: U8 = 3u8
+pub const COT_ACTIVATION: U8 = 6u8
+pub const COT_ACTIVATION_CON: U8 = 7u8
+pub const COT_DEACTIVATION: U8 = 8u8
+pub const COT_ACTIVATION_TERM: U8 = 10u8
+pub const COT_INTERROGATED_BY_STATION: U8 = 20u8
+
+/// IEC 104 U-frame unnumbered control function.
+pub enum UFrameCommand {
+	StartDtAct
+	StartDtCon
+	StopDtAct
+	StopDtCon
+	TestFrAct
+	TestFrCon
+}
+
+def UFrameCommand {
+	/// Encodes this U-frame command to the first APCI control octet.
+	@NoGC
+	pub fun ToByte(self) -> U8 {
+		match self {
+			.StartDtAct => 0x07u8
+			.StartDtCon => 0x0Bu8
+			.StopDtAct => 0x13u8
+			.StopDtCon => 0x23u8
+			.TestFrAct => 0x43u8
+			.TestFrCon => 0x83u8
+		}
+	}
+
+	/// Decodes the first APCI control octet into a `UFrameCommand`.
+	pub fun FromByte(b: U8) -> UFrameCommand ! GridError {
+		if b == 0x07u8 {
+			return .Ok(.StartDtAct)
+		}
+		if b == 0x0Bu8 {
+			return .Ok(.StartDtCon)
+		}
+		if b == 0x13u8 {
+			return .Ok(.StopDtAct)
+		}
+		if b == 0x23u8 {
+			return .Ok(.StopDtCon)
+		}
+		if b == 0x43u8 {
+			return .Ok(.TestFrAct)
+		}
+		if b == 0x83u8 {
+			return .Ok(.TestFrCon)
+		}
+		.Err(GridError.New(.InvalidFrame, "unknown IEC 104 U-frame control byte: " + b.ToString()))
+	}
+}
+
+def UFrameCommand: Eq {
+	/// Returns `true` if both commands match.
+	@NoGC
+	pub fun Eq(self, other: UFrameCommand) -> Bool {
+		self.ToByte() == other.ToByte()
+	}
+}
+
+/// 7-byte IEC 60870-5-101/104 `CP56Time2a` binary timestamp.
+pub struct Cp56Time2a {
+	pub milliseconds: U16 // 0..59999
+	pub minute: U8 // 0..59
+	pub invalid: Bool = false
+	pub hour: U8 // 0..23
+	pub summerTime: Bool = false
+	pub dayOfMonth: U8 // 1..31
+	pub dayOfWeek: U8 = 1u8 // 1..7
+	pub month: U8 // 1..12
+	pub year: U8 // 0..99 (2000 + year)
+}
+
+def Cp56Time2a {
+	/// Encodes this timestamp into 7 bytes appended to `out`.
+	pub fun EncodeInto(self, out: List[U8]) -> Unit ! GridError {
+		if self.milliseconds > 59_999u16 || self.minute > 59u8 || self.hour > 23u8 ||
+				self.dayOfMonth < 1u8 || self.dayOfMonth > 31u8 || self.month < 1u8 ||
+				self.month > 12u8 || self.year > 99u8 {
+			return .Err(GridError.New(.InvalidFrame, "CP56Time2a field out of valid range"))
+		}
+		bytes.AppendU16Le(out, self.milliseconds)
+		out.Push((self.minute & 0x3Fu8) | (if self.invalid { 0x80u8 } else { 0u8 }))
+		out.Push((self.hour & 0x1Fu8) | (if self.summerTime { 0x80u8 } else { 0u8 }))
+		out.Push((self.dayOfMonth & 0x1Fu8) | ((self.dayOfWeek & 0x07u8) << 5u8))
+		out.Push(self.month & 0x0Fu8)
+		out.Push(self.year & 0x7Fu8)
+		.Ok(.())
+	}
+
+	/// Decodes a 7-byte `CP56Time2a` timestamp starting at `offset` in `buf`.
+	pub fun Decode(buf: Slice[U8], offset: I64) -> Cp56Time2a ! GridError {
+		if offset < 0 || offset + 7 > buf.Len() {
+			return .Err(GridError.New(.DecodeError, "truncated CP56Time2a timestamp"))
+		}
+		let ms = match bytes.ReadU16LeSlice(buf, offset) {
+			.Ok(v) => v
+			.Err(_) => return .Err(GridError.New(.DecodeError, "bad CP56Time2a ms"))
+		}
+		let minByte = buf[offset + 2]
+		let hrByte = buf[offset + 3]
+		let dayByte = buf[offset + 4]
+		let mon = buf[offset + 5] & 0x0Fu8
+		let yr = buf[offset + 6] & 0x7Fu8
+		let min = minByte & 0x3Fu8
+		let hr = hrByte & 0x1Fu8
+		let dom = dayByte & 0x1Fu8
+		let dow = (dayByte >> 5u8) & 0x07u8
+		if ms > 59_999u16 || min > 59u8 || hr > 23u8 || dom < 1u8 || dom > 31u8 || mon < 1u8 ||
+				mon > 12u8 || yr > 99u8 {
+			return .Err(GridError.New(.DecodeError, "CP56Time2a decoded field out of range"))
+		}
+		.Ok(Cp56Time2a{
+			milliseconds: ms
+			minute: min
+			invalid: (minByte & 0x80u8) != 0u8
+			hour: hr
+			summerTime: (hrByte & 0x80u8) != 0u8
+			dayOfMonth: dom
+			dayOfWeek: dow
+			month: mon
+			year: yr
+		})
+	}
+}
+
+def Cp56Time2a: Eq {
+	/// Returns `true` if all timestamp fields match.
+	@NoGC
+	pub fun Eq(self, other: Cp56Time2a) -> Bool {
+		self.milliseconds == other.milliseconds && self.minute == other.minute &&
+			self.invalid == other.invalid && self.hour == other.hour &&
+			self.summerTime == other.summerTime && self.dayOfMonth == other.dayOfMonth &&
+			self.dayOfWeek == other.dayOfWeek && self.month == other.month &&
+			self.year == other.year
+	}
+}
+
+/// Typed IEC 104 Information Object value.
+pub enum Iec104ObjectValue {
+	SinglePoint(Bool, U8) // (on, qualityFlags)
+	DoublePoint(U8, U8) // (dpi 0..3, qualityFlags)
+	MeasuredScaled(I16, U8) // (scaled, qds)
+	MeasuredFloat(F32, U8) // (ieeeFloat, qds)
+	SinglePointTime(Bool, U8, Cp56Time2a)
+	MeasuredFloatTime(F32, U8, Cp56Time2a)
+	SingleCommand(Bool, Bool) // (on, selectBeforeOperate)
+	DoubleCommand(U8, Bool) // (dcs 0..3, selectBeforeOperate)
+	InterrogationQoi(U8) // QOI = 20 (station interrogation)
+}
+
+/// A single IEC 104 Information Object (`24-bit IOA` + typed value).
+pub struct Iec104InfoObject {
+	pub ioa: U32
+	pub value: Iec104ObjectValue
+}
+
+/// Decoded IEC 60870-5-104 ASDU.
+pub struct Iec104Asdu {
+	pub typeId: U8
+	pub isSequence: Bool = false
+	pub cot: U8
+	pub negativeConfirm: Bool = false
+	pub testBit: Bool = false
+	pub originatorAddr: U8 = 0u8
+	pub commonAddr: U16
+	pub objects: List[Iec104InfoObject]
+}
+
+/// Decoded IEC 60870-5-104 APDU frame (`I`, `S`, or `U` format).
+pub enum Iec104Frame {
+	IFrame(U16, U16, Iec104Asdu) // (sendSeq, recvSeq, asdu)
+	SFrame(U16) // (recvSeq)
+	UFrame(UFrameCommand)
+}
+
+/// Advances a 15-bit IEC 104 sequence number modulo 32768.
+@NoGC
+pub fun NextSeq15(seq: U16) -> U16 {
+	((seq as I64 + 1) % IEC104_SEQ_MOD as I64) as U16
+}
+
+/// Computes forward modular distance `(newer - older) mod 32768`.
+@NoGC
+pub fun SeqDiff15(newer: U16, older: U16) -> I64 {
+	let m = IEC104_SEQ_MOD as I64
+	(newer as I64 - older as I64 + m) % m
+}
+
+fun WriteU24Le(out: List[U8], v: U32) {
+	out.Push((v & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+}
+
+fun ReadU24Le(buf: Slice[U8], off: I64) -> U32 ! GridError {
+	if off < 0 || off + 3 > buf.Len() {
+		return .Err(GridError.New(.DecodeError, "truncated 24-bit IOA"))
+	}
+	.Ok((buf[off] as U32) | ((buf[off + 1] as U32) << 8u32) | ((buf[off + 2] as U32) << 16u32))
+}
+
+/// Encodes an `Iec104Asdu` into bytes.
+pub fun EncodeAsdu(asdu: Iec104Asdu) -> List[U8] ! GridError {
+	if asdu.objects.Len() == 0 || asdu.objects.Len() > 127 {
+		return .Err(GridError.New(.InvalidFrame, "ASDU object count must be in 1..127"))
+	}
+	let out = List[U8].WithCapacity(6 + asdu.objects.Len() * 12)
+	out.Push(asdu.typeId)
+	let vsq = (asdu.objects.Len() as U8) | (if asdu.isSequence { 0x80u8 } else { 0u8 })
+	out.Push(vsq)
+	let cotByte = (asdu.cot & 0x3Fu8) | (if asdu.negativeConfirm { 0x40u8 } else { 0u8 }) |
+		(if asdu.testBit { 0x80u8 } else { 0u8 })
+	out.Push(cotByte)
+	out.Push(asdu.originatorAddr)
+	bytes.AppendU16Le(out, asdu.commonAddr)
+
+	var i: I64 = 0
+	for i < asdu.objects.Len() {
+		let obj = asdu.objects[i]
+		if !asdu.isSequence || i == 0 {
+			WriteU24Le(out, obj.ioa)
+		}
+		match obj.value {
+			.SinglePoint(on, q) => {
+				out.Push((q & 0xFEu8) | (if on { 1u8 } else { 0u8 }))
+			}
+			.DoublePoint(dpi, q) => {
+				out.Push((q & 0xFCu8) | (dpi & 0x03u8))
+			}
+			.MeasuredScaled(val, qds) => {
+				bytes.AppendU16Le(out, val as U16)
+				out.Push(qds)
+			}
+			.MeasuredFloat(val, qds) => {
+				bytes.AppendU32Le(out, val.ToBits())
+				out.Push(qds)
+			}
+			.SinglePointTime(on, q, ts) => {
+				out.Push((q & 0xFEu8) | (if on { 1u8 } else { 0u8 }))
+				try ts.EncodeInto(out)
+			}
+			.MeasuredFloatTime(val, qds, ts) => {
+				bytes.AppendU32Le(out, val.ToBits())
+				out.Push(qds)
+				try ts.EncodeInto(out)
+			}
+			.SingleCommand(on, sel) => {
+				out.Push((if on { 1u8 } else { 0u8 }) | (if sel { 0x80u8 } else { 0u8 }))
+			}
+			.DoubleCommand(dcs, sel) => {
+				out.Push((dcs & 0x03u8) | (if sel { 0x80u8 } else { 0u8 }))
+			}
+			.InterrogationQoi(qoi) => {
+				out.Push(qoi)
+			}
+		}
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes an `Iec104Asdu` from bytes.
+pub fun DecodeAsdu(buf: Slice[U8]) -> Iec104Asdu ! GridError {
+	if buf.Len() < 6 {
+		return .Err(GridError.New(.DecodeError, "IEC 104 ASDU shorter than 6 bytes"))
+	}
+	let typeId = buf[0]
+	let vsq = buf[1]
+	let isSeq = (vsq & 0x80u8) != 0u8
+	let count = (vsq & 0x7Fu8) as I64
+	if count == 0 {
+		return .Err(GridError.New(.DecodeError, "IEC 104 ASDU count is 0"))
+	}
+	let cotRaw = buf[2]
+	let cot = cotRaw & 0x3Fu8
+	let neg = (cotRaw & 0x40u8) != 0u8
+	let testBit = (cotRaw & 0x80u8) != 0u8
+	let orig = buf[3]
+	let coa = match bytes.ReadU16LeSlice(buf, 4) {
+		.Ok(v) => v
+		.Err(_) => return .Err(GridError.New(.DecodeError, "failed to read ASDU COA"))
+	}
+	let objs = List[Iec104InfoObject].WithCapacity(count)
+	var pos: I64 = 6
+	var baseIoa: U32 = 0u32
+	var i: I64 = 0
+	for i < count {
+		let ioa: U32 = if !isSeq || i == 0 {
+			let v = try ReadU24Le(buf, pos)
+			pos += 3
+			baseIoa = v
+			v
+		} else {
+			baseIoa + i as U32
+		}
+		if typeId == ASDU_M_SP_NA_1 {
+			if pos + 1 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated M_SP_NA_1"))
+			}
+			let b = buf[pos]
+			pos += 1
+			objs.Push(Iec104InfoObject{ ioa: ioa; value: .SinglePoint((b & 1u8) != 0u8, b & 0xFEu8) })
+		} else if typeId == ASDU_M_DP_NA_1 {
+			if pos + 1 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated M_DP_NA_1"))
+			}
+			let b = buf[pos]
+			pos += 1
+			objs.Push(Iec104InfoObject{ ioa: ioa; value: .DoublePoint(b & 0x03u8, b & 0xFCu8) })
+		} else if typeId == ASDU_M_ME_NB_1 {
+			if pos + 3 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated M_ME_NB_1"))
+			}
+			let raw = match bytes.ReadU16LeSlice(buf, pos) {
+				.Ok(v) => v as I16
+				.Err(_) => return .Err(GridError.New(.DecodeError, "bad M_ME_NB_1 value"))
+			}
+			let qds = buf[pos + 2]
+			pos += 3
+			objs.Push(Iec104InfoObject{ ioa: ioa; value: .MeasuredScaled(raw, qds) })
+		} else if typeId == ASDU_M_ME_NC_1 {
+			if pos + 5 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated M_ME_NC_1"))
+			}
+			let bits = match bytes.ReadU32LeSlice(buf, pos) {
+				.Ok(v) => v
+				.Err(_) => return .Err(GridError.New(.DecodeError, "bad M_ME_NC_1 float"))
+			}
+			let qds = buf[pos + 4]
+			pos += 5
+			objs.Push(Iec104InfoObject{ ioa: ioa; value: .MeasuredFloat(F32.FromBits(bits), qds) })
+		} else if typeId == ASDU_M_SP_TB_1 {
+			if pos + 8 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated M_SP_TB_1"))
+			}
+			let b = buf[pos]
+			let ts = try Cp56Time2a.Decode(buf, pos + 1)
+			pos += 8
+			objs.Push(Iec104InfoObject{ ioa: ioa; value: .SinglePointTime((b & 1u8) != 0u8, b & 0xFEu8, ts) })
+		} else if typeId == ASDU_M_ME_TF_1 {
+			if pos + 12 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated M_ME_TF_1"))
+			}
+			let bits = match bytes.ReadU32LeSlice(buf, pos) {
+				.Ok(v) => v
+				.Err(_) => return .Err(GridError.New(.DecodeError, "bad M_ME_TF_1 float"))
+			}
+			let qds = buf[pos + 4]
+			let ts = try Cp56Time2a.Decode(buf, pos + 5)
+			pos += 12
+			objs.Push(Iec104InfoObject{ ioa: ioa; value: .MeasuredFloatTime(F32.FromBits(bits), qds, ts) })
+		} else if typeId == ASDU_C_SC_NA_1 {
+			if pos + 1 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated C_SC_NA_1"))
+			}
+			let b = buf[pos]
+			pos += 1
+			objs.Push(Iec104InfoObject{
+				ioa: ioa
+				value: .SingleCommand((b & 1u8) != 0u8, (b & 0x80u8) != 0u8)
+			})
+		} else if typeId == ASDU_C_DC_NA_1 {
+			if pos + 1 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated C_DC_NA_1"))
+			}
+			let b = buf[pos]
+			pos += 1
+			objs.Push(Iec104InfoObject{ ioa: ioa; value: .DoubleCommand(b & 0x03u8, (b & 0x80u8) != 0u8) })
+		} else if typeId == ASDU_C_IC_NA_1 {
+			if pos + 1 > buf.Len() {
+				return .Err(GridError.New(.DecodeError, "truncated C_IC_NA_1"))
+			}
+			let qoi = buf[pos]
+			pos += 1
+			objs.Push(Iec104InfoObject{ ioa: ioa; value: .InterrogationQoi(qoi) })
+		} else {
+			return .Err(GridError.New(.DecodeError, "unsupported IEC 104 ASDU typeId: " + typeId.ToString()))
+		}
+		i += 1
+	}
+	.Ok(Iec104Asdu{
+		typeId: typeId
+		isSequence: isSeq
+		cot: cot
+		negativeConfirm: neg
+		testBit: testBit
+		originatorAddr: orig
+		commonAddr: coa
+		objects: objs
+	})
+}
+
+/// Encodes an `Iec104Frame` into APCI+ASDU wire bytes, appending to `out`.
+pub fun EncodeIec104Frame(frame: Iec104Frame, limits: GridLimits, var out: List[U8]) -> Unit ! GridError {
+	try limits.Validate()
+	match frame {
+		.UFrame(cmd) => {
+			out.Reserve(6)
+			out.Push(IEC104_START_BYTE)
+			out.Push(4u8)
+			out.Push(cmd.ToByte())
+			out.Push(0u8)
+			out.Push(0u8)
+			out.Push(0u8)
+			.Ok(.())
+		}
+		.SFrame(recvSeq) => {
+			let rEnc = (recvSeq & 0x7FFFu16) << 1u16
+			out.Reserve(6)
+			out.Push(IEC104_START_BYTE)
+			out.Push(4u8)
+			out.Push(0x01u8)
+			out.Push(0u8)
+			bytes.AppendU16Le(out, rEnc)
+			.Ok(.())
+		}
+		.IFrame(sendSeq, recvSeq, asdu) => {
+			let asduBytes = try EncodeAsdu(asdu)
+			let apduLen = 4 + asduBytes.Len()
+			if apduLen > limits.maxIec104ApduLen {
+				return .Err(GridError.New(.LimitExceeded, "IEC 104 APDU exceeds maxIec104ApduLen"))
+			}
+			let sEnc = (sendSeq & 0x7FFFu16) << 1u16
+			let rEnc = (recvSeq & 0x7FFFu16) << 1u16
+			out.Reserve(2 + apduLen)
+			out.Push(IEC104_START_BYTE)
+			out.Push(apduLen as U8)
+			bytes.AppendU16Le(out, sEnc)
+			bytes.AppendU16Le(out, rEnc)
+			out.AppendSlice(asduBytes.AsSlice())
+			.Ok(.())
+		}
+	}
+}
+
+/// Attempts to decode one complete `Iec104Frame` from `buf`, returning `(frame, consumedBytes)` or `.None` on half-packet.
+pub fun TryDecodeIec104Frame(buf: Slice[U8], limits: GridLimits) -> ?struct(Iec104Frame, I64) ! GridError {
+	try limits.Validate()
+	if buf.Len() < 2 {
+		return .Ok(.None)
+	}
+	if buf[0] != IEC104_START_BYTE {
+		return .Err(GridError.New(.InvalidFrame, "IEC 104 frame missing 0x68 start byte"))
+	}
+	let apduLen = buf[1] as I64
+	if apduLen < 4 {
+		return .Err(GridError.New(.InvalidFrame, "IEC 104 APDU length < 4"))
+	}
+	if apduLen > limits.maxIec104ApduLen {
+		return .Err(GridError.New(.LimitExceeded, "IEC 104 APDU length exceeds maxIec104ApduLen"))
+	}
+	let totalLen = 2 + apduLen
+	if buf.Len() < totalLen {
+		return .Ok(.None)
+	}
+	let c0 = buf[2]
+	if (c0 & 0x01u8) == 0u8 {
+		// I-frame
+		if apduLen < 10 {
+			return .Err(GridError.New(.InvalidFrame, "IEC 104 I-frame missing ASDU"))
+		}
+		let sRaw = match bytes.ReadU16LeSlice(buf, 2) {
+			.Ok(v) => v
+			.Err(_) => return .Err(GridError.New(.DecodeError, "bad I-frame sendSeq"))
+		}
+		let rRaw = match bytes.ReadU16LeSlice(buf, 4) {
+			.Ok(v) => v
+			.Err(_) => return .Err(GridError.New(.DecodeError, "bad I-frame recvSeq"))
+		}
+		if (rRaw & 1u16) != 0u16 {
+			return .Err(GridError.New(.InvalidFrame, "IEC 104 I-frame recvSeq LSB must be 0"))
+		}
+		let asdu = try DecodeAsdu(buf[6..totalLen])
+		return .Ok(.Some(.(.IFrame(sRaw >> 1u16, rRaw >> 1u16, asdu), totalLen)))
+	}
+	if (c0 & 0x03u8) == 0x01u8 {
+		// S-frame
+		if apduLen != 4 {
+			return .Err(GridError.New(.InvalidFrame, "IEC 104 S-frame APDU length must be 4"))
+		}
+		let rRaw = match bytes.ReadU16LeSlice(buf, 4) {
+			.Ok(v) => v
+			.Err(_) => return .Err(GridError.New(.DecodeError, "bad S-frame recvSeq"))
+		}
+		if (rRaw & 1u16) != 0u16 {
+			return .Err(GridError.New(.InvalidFrame, "IEC 104 S-frame recvSeq LSB must be 0"))
+		}
+		return .Ok(.Some(.(.SFrame(rRaw >> 1u16), totalLen)))
+	}
+	// U-frame (low 2 bits == 0b11)
+	if apduLen != 4 {
+		return .Err(GridError.New(.InvalidFrame, "IEC 104 U-frame APDU length must be 4"))
+	}
+	let cmd = try UFrameCommand.FromByte(c0)
+	.Ok(.Some(.(.UFrame(cmd), totalLen)))
+}
+
+/// Sans-IO IEC 60870-5-104 Client / Server station state machine with mod-32768 `k`/`w` windowing.
+pub struct Iec104Station {
+	pub isServer: Bool
+	pub commonAddr: U16
+	pub dtActive: Bool
+	pub vS: U16 // Next send sequence number
+	pub vR: U16 // Next expected receive sequence number
+	pub ackSeq: U16 // Last sendSeq acknowledged by peer
+	pub unackedRecv: I64 // Unacknowledged received I-frames (triggers S-frame at >= w)
+	pub kWindow: I64
+	pub wThreshold: I64
+	pub telemetryPoints: List[Iec104InfoObject]
+	pub receivedAsdus: List[Iec104Asdu]
+}
+
+def Iec104Station {
+	/// Creates a new IEC 104 Client station (`k = 12`, `w = 8`).
+	pub fun NewClient(commonAddr: U16) -> Iec104Station {
+		Iec104Station{
+			isServer: false
+			commonAddr: commonAddr
+			dtActive: false
+			vS: 0u16
+			vR: 0u16
+			ackSeq: 0u16
+			unackedRecv: 0
+			kWindow: 12
+			wThreshold: 8
+			telemetryPoints: List[Iec104InfoObject].New()
+			receivedAsdus: List[Iec104Asdu].New()
+		}
+	}
+
+	/// Creates a new IEC 104 Server / Outstation (`k = 12`, `w = 8`).
+	pub fun NewServer(commonAddr: U16) -> Iec104Station {
+		Iec104Station{
+			isServer: true
+			commonAddr: commonAddr
+			dtActive: false
+			vS: 0u16
+			vR: 0u16
+			ackSeq: 0u16
+			unackedRecv: 0
+			kWindow: 12
+			wThreshold: 8
+			telemetryPoints: List[Iec104InfoObject].New()
+			receivedAsdus: List[Iec104Asdu].New()
+		}
+	}
+
+	/// Registers a telemetry point reported during General Interrogation (`C_IC_NA_1`).
+	pub fun AddTelemetryPoint(self, obj: Iec104InfoObject) {
+		self.telemetryPoints.Push(obj)
+	}
+
+	/// Returns the number of unacknowledged outbound I-frames in flight (`(vS - ackSeq) mod 32768`).
+	@NoGC
+	pub fun InFlightCount(self) -> I64 {
+		SeqDiff15(self.vS, self.ackSeq)
+	}
+
+	/// Builds an outbound `STARTDT act` U-frame.
+	pub fun BuildStartDt(self) -> Iec104Frame {
+		.UFrame(.StartDtAct)
+	}
+
+	/// Builds an outbound `STOPDT act` U-frame.
+	pub fun BuildStopDt(self) -> Iec104Frame {
+		.UFrame(.StopDtAct)
+	}
+
+	/// Builds an outbound `TESTFR act` U-frame.
+	pub fun BuildTestFr(self) -> Iec104Frame {
+		.UFrame(.TestFrAct)
+	}
+
+	/// Builds an outbound supervisory S-frame acknowledging `vR`.
+	pub fun BuildSupervisoryAck(var self) -> Iec104Frame {
+		self.unackedRecv = 0
+		.SFrame(self.vR)
+	}
+
+	/// Builds an outbound I-frame carrying `asdu`, enforcing `dtActive` and `k`-window backpressure.
+	pub fun BuildIFrame(var self, asdu: Iec104Asdu) -> Iec104Frame ! GridError {
+		if !self.dtActive {
+			return .Err(GridError.New(.ProtocolState, "IEC 104 data transfer not active (STARTDT required)"))
+		}
+		if self.InFlightCount() >= self.kWindow {
+			return .Err(GridError.New(.SequenceError, "IEC 104 transmit window k exceeded"))
+		}
+		let ns = self.vS
+		self.vS = NextSeq15(self.vS)
+		self.unackedRecv = 0
+		.Ok(.IFrame(ns, self.vR, asdu))
+	}
+
+	/// Builds a General Interrogation (`C_IC_NA_1`, QOI=20) I-frame.
+	pub fun BuildGeneralInterrogation(var self) -> Iec104Frame ! GridError {
+		let asdu = Iec104Asdu{
+			typeId: ASDU_C_IC_NA_1
+			cot: COT_ACTIVATION
+			commonAddr: self.commonAddr
+			objects: [Iec104InfoObject{ ioa: 0u32; value: .InterrogationQoi(20u8) }]
+		}
+		self.BuildIFrame(asdu)
+	}
+
+	/// Processes an inbound `Iec104Frame` and returns zero or more protocol reply frames.
+	pub fun HandleFrame(var self, frame: Iec104Frame) -> List[Iec104Frame] ! GridError {
+		let replies = List[Iec104Frame].New()
+		match frame {
+			.UFrame(cmd) => {
+				match cmd {
+					.StartDtAct => {
+						self.dtActive = true
+						replies.Push(.UFrame(.StartDtCon))
+					}
+					.StartDtCon => {
+						self.dtActive = true
+					}
+					.StopDtAct => {
+						self.dtActive = false
+						replies.Push(.UFrame(.StopDtCon))
+					}
+					.StopDtCon => {
+						self.dtActive = false
+					}
+					.TestFrAct => {
+						replies.Push(.UFrame(.TestFrCon))
+					}
+					.TestFrCon => {}
+				}
+				return .Ok(replies)
+			}
+			.SFrame(nr) => {
+				try self.UpdateAck(nr)
+				return .Ok(replies)
+			}
+			.IFrame(ns, nr, asdu) => {
+				if !self.dtActive {
+					return .Err(GridError.New(.ProtocolState, "received I-frame while STARTDT inactive"))
+				}
+				if ns != self.vR {
+					return .Err(GridError.New(
+						.SequenceError,
+						"IEC 104 I-frame sequence mismatch: expected " + self.vR.ToString() + ", got " + ns.ToString(),
+					))
+				}
+				try self.UpdateAck(nr)
+				self.vR = NextSeq15(self.vR)
+				self.unackedRecv += 1
+				self.receivedAsdus.Push(asdu)
+
+				if self.isServer && asdu.typeId == ASDU_C_IC_NA_1 && asdu.cot == COT_ACTIVATION {
+					// Activation Confirmation
+					replies.Push(try self.BuildIFrame(Iec104Asdu{
+						typeId: ASDU_C_IC_NA_1
+						cot: COT_ACTIVATION_CON
+						commonAddr: self.commonAddr
+						objects: asdu.objects
+					}))
+					// Send each registered telemetry point
+					var ti: I64 = 0
+					for ti < self.telemetryPoints.Len() {
+						let pt = self.telemetryPoints[ti]
+						let ptType: U8 = match pt.value {
+							.SinglePoint(_, _) => ASDU_M_SP_NA_1
+							.DoublePoint(_, _) => ASDU_M_DP_NA_1
+							.MeasuredScaled(_, _) => ASDU_M_ME_NB_1
+							.MeasuredFloat(_, _) => ASDU_M_ME_NC_1
+							.SinglePointTime(_, _, _) => ASDU_M_SP_TB_1
+							.MeasuredFloatTime(_, _, _) => ASDU_M_ME_TF_1
+							_ => ASDU_M_SP_NA_1
+						}
+						replies.Push(try self.BuildIFrame(Iec104Asdu{
+							typeId: ptType
+							cot: COT_INTERROGATED_BY_STATION
+							commonAddr: self.commonAddr
+							objects: [pt]
+						}))
+						ti += 1
+					}
+					// Activation Termination
+					replies.Push(try self.BuildIFrame(Iec104Asdu{
+						typeId: ASDU_C_IC_NA_1
+						cot: COT_ACTIVATION_TERM
+						commonAddr: self.commonAddr
+						objects: asdu.objects
+					}))
+				} else if self.isServer &&
+						(asdu.typeId == ASDU_C_SC_NA_1 || asdu.typeId == ASDU_C_DC_NA_1) &&
+						asdu.cot == COT_ACTIVATION {
+					replies.Push(try self.BuildIFrame(Iec104Asdu{
+						typeId: asdu.typeId
+						cot: COT_ACTIVATION_CON
+						commonAddr: self.commonAddr
+						objects: asdu.objects
+					}))
+				} else if self.unackedRecv >= self.wThreshold {
+					replies.Push(self.BuildSupervisoryAck())
+				}
+				return .Ok(replies)
+			}
+		}
+	}
+
+	fun UpdateAck(var self, nr: U16) -> Unit ! GridError {
+		let inFlight = SeqDiff15(self.vS, self.ackSeq)
+		let ackAdvance = SeqDiff15(nr, self.ackSeq)
+		if ackAdvance > inFlight {
+			return .Err(GridError.New(.SequenceError, "IEC 104 peer acknowledged unsent sequence number"))
+		}
+		self.ackSeq = nr
+		.Ok(.())
+	}
+}
