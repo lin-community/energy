@@ -1,7 +1,7 @@
 [package]
 name = "energy"
 version = "0.1.0"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin power and energy telemetry protocol suite: IEC 60870-5-104, DL/T 645-2007, OCPP 1.6J/2.0.1 JSON-RPC, IEC 61850 MMS-lite BER/TLV, and smart-socket TCP adapters."
 description_zh = "纯 Lin 电力与能源遥测协议套件：支持 IEC 60870-5-104、DL/T 645-2007 智能电表、OCPP 1.6J/2.0.1 充电桩 JSON-RPC、IEC 61850 MMS-lite BER/TLV 帧及 smart-socket TCP 适配器。"
