@@ -1,5 +1,5 @@
 [package]
-name = "power-grid"
+name = "energy"
 version = "0.1.0"
 lin = ">=0.22.0"
 entry = "src"

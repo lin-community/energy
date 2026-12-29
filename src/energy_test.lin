@@ -1,4 +1,4 @@
-//! Sans-IO unit tests and adversarial malformed-frame tests for `power-grid`.
+//! Sans-IO unit tests and adversarial malformed-frame tests for `energy`.
 
 @file:When(BuildTarget.IS_TEST)
 

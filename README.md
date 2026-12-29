@@ -1,4 +1,4 @@
-# power-grid
+# energy
 
 English | [简体中文](README.zh-CN.md)
 
@@ -14,20 +14,20 @@ Pure-Lin power and energy telemetry protocol suite combining portable Sans-IO pr
 
 ## Installation
 
-Add `power-grid` to your `lin.toml` (requires Lin `>=0.22.0`):
+Add `energy` to your `lin.toml` (requires Lin `>=0.22.0`):
 
 ```toml
 [dependencies]
-power_grid = { pkg = "lin-community/power-grid", version = "^0.1.0" }
+energy = { pkg = "lin-community/energy", version = "^0.1.0" }
 ```
 
 ## Quick Start
 
 ```lin
-import power_grid
+import energy
 
 pub fun Main() {
-	var client = power_grid.Iec104Station.NewClient(1u16)
+	var client = energy.Iec104Station.NewClient(1u16)
 	_ = client.BuildStartDt()
 }
 ```

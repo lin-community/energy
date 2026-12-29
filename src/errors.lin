@@ -1,9 +1,9 @@
-//! Shared error types and anti-bomb resource limits for `power-grid`.
+//! Shared error types and anti-bomb resource limits for `energy`.
 
 /// Package version matching `lin.toml`.
 pub const VERSION: String = "0.1.0"
 
-/// Classification of a `power-grid` protocol or transport error.
+/// Classification of a `energy` protocol or transport error.
 pub enum GridErrorKind {
 	InvalidConfig
 	InvalidFrame
