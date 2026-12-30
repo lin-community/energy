@@ -47,7 +47,8 @@ pub fun ParseDlt645Address(digits: String) -> Array[U8, 6] ! GridError {
 
 /// Formats a 6-byte wire BCD meter address (`A0..A5`) into a 12-digit ASCII string.
 pub fun FormatDlt645Address(addr: Array[U8, 6]) -> String ! GridError {
-	let out = List[U8].WithCapacity(12)
+	var out: Array[U8, 12] = Array.Zero()
+	var pos: I64 = 0
 	var i: I64 = 5
 	for i >= 0 {
 		let b = addr[i]
@@ -56,19 +57,26 @@ pub fun FormatDlt645Address(addr: Array[U8, 6]) -> String ! GridError {
 		if hi > 9u8 || lo > 9u8 {
 			return .Err(GridError.New(.DecodeError, "invalid BCD nibble in DL/T 645 address"))
 		}
-		out.Push(b'0' + hi)
-		out.Push(b'0' + lo)
+		out[pos] = b'0' + hi
+		out[pos + 1] = b'0' + lo
+		pos += 2
 		i -= 1
 	}
 	.Ok(String.FromBytes(out.AsSlice()))
 }
 
 /// Computes the DL/T 645-2007 mod-256 CS checksum over `slice`.
+@Inline
 @NoGC
 pub fun ComputeDlt645Checksum(slice: Slice[U8]) -> U8 {
+	let n = slice.Len()
 	var sum: U32 = 0u32
 	var i: I64 = 0
-	for i < slice.Len() {
+	for i + 4 <= n {
+		sum += slice[i] as U32 + slice[i + 1] as U32 + slice[i + 2] as U32 + slice[i + 3] as U32
+		i += 4
+	}
+	for i < n {
 		sum += slice[i] as U32
 		i += 1
 	}
@@ -171,28 +179,33 @@ pub fun EncodeDlt645Frame(
 	var out: List[U8],
 ) -> Unit ! GridError {
 	try limits.Validate()
-	if frame.data.Len() > limits.maxDlt645DataLen {
+	let dataLen = frame.data.Len()
+	if dataLen > limits.maxDlt645DataLen {
 		return .Err(GridError.New(.LimitExceeded, "DL/T 645 data exceeds maxDlt645DataLen"))
 	}
+	out.Reserve((if withPreamble { 16 } else { 12 }) + dataLen)
 	if withPreamble {
 		out.Push(DLT645_PREAMBLE)
 		out.Push(DLT645_PREAMBLE)
 		out.Push(DLT645_PREAMBLE)
 		out.Push(DLT645_PREAMBLE)
 	}
-	let startIdx = out.Len()
+	var sum: U32 = DLT645_START as U32 + DLT645_START as U32 + frame.control as U32 + dataLen as U32
+	sum += frame.address[0] as U32 + frame.address[1] as U32 + frame.address[2] as U32 +
+		frame.address[3] as U32 + frame.address[4] as U32 + frame.address[5] as U32
 	out.Push(DLT645_START)
 	out.AppendSlice(frame.address.AsSlice())
 	out.Push(DLT645_START)
 	out.Push(frame.control)
-	out.Push(frame.data.Len() as U8)
+	out.Push(dataLen as U8)
 	var i: I64 = 0
-	for i < frame.data.Len() {
-		out.Push((frame.data[i] as U32 + 0x33u32 & 0xFFu32) as U8)
+	for i < dataLen {
+		let b = (frame.data[i] as U32 + 0x33u32 & 0xFFu32) as U8
+		sum += b as U32
+		out.Push(b)
 		i += 1
 	}
-	let cs = ComputeDlt645Checksum(out.AsSlice()[startIdx..out.Len()])
-	out.Push(cs)
+	out.Push((sum & 0xFFu32) as U8)
 	out.Push(DLT645_END)
 	.Ok(.())
 }
@@ -200,11 +213,12 @@ pub fun EncodeDlt645Frame(
 /// Attempts to decode one complete `Dlt645Frame` from `buf` (skipping leading `0xFE` preambles).
 pub fun TryDecodeDlt645Frame(buf: Slice[U8], limits: GridLimits) -> ?struct(Dlt645Frame, I64) ! GridError {
 	try limits.Validate()
+	let bufLen = buf.Len()
 	var start: I64 = 0
-	for start < buf.Len() && buf[start] == DLT645_PREAMBLE {
+	for start < bufLen && buf[start] == DLT645_PREAMBLE {
 		start += 1
 	}
-	let rem = buf.Len() - start
+	let rem = bufLen - start
 	if rem == 0 {
 		return .Ok(.None)
 	}
@@ -235,16 +249,15 @@ pub fun TryDecodeDlt645Frame(buf: Slice[U8], limits: GridLimits) -> ?struct(Dlt6
 	if expectedCs != actualCs {
 		return .Err(GridError.New(.ChecksumMismatch, "DL/T 645 CS checksum mismatch"))
 	}
-	var addr: Array[U8, 6] = Array.Zero()
-	var ai: I64 = 0
-	for ai < 6 {
-		addr[ai] = buf[start + 1 + ai]
-		ai += 1
-	}
+	let addr: Array[U8, 6] = [
+		buf[start + 1], buf[start + 2], buf[start + 3], buf[start + 4], buf[start + 5],
+		buf[start + 6],
+	]
 	let decodedData = List[U8].WithCapacity(dataLen)
+	let dataOff = start + 10
 	var di: I64 = 0
 	for di < dataLen {
-		decodedData.Push((buf[start + 10 + di] as U32 + 256u32 - 0x33u32 & 0xFFu32) as U8)
+		decodedData.Push((buf[dataOff + di] as U32 + 205u32 & 0xFFu32) as U8)
 		di += 1
 	}
 	.Ok(.Some(.(Dlt645Frame{ address: addr; control: ctrl; data: decodedData }, endIdx)))

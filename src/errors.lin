@@ -1,7 +1,7 @@
 //! Shared error types and anti-bomb resource limits for `energy`.
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.1.1"
+pub const VERSION: String = "0.1.2"
 
 /// Classification of a `energy` protocol or transport error.
 pub enum GridErrorKind {
@@ -114,6 +114,7 @@ def GridLimits {
 	}
 
 	/// Validates that all configured limits are strictly positive and within spec bounds.
+	@Inline
 	pub fun Validate(self) -> Unit ! GridError {
 		if self.maxIec104ApduLen < 4 || self.maxIec104ApduLen > 253 {
 			return .Err(GridError.New(.InvalidConfig, "maxIec104ApduLen must be in 4..253"))

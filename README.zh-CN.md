@@ -18,7 +18,7 @@
 
 ```toml
 [dependencies]
-energy = { pkg = "lin-community/energy", version = "^0.1.0" }
+energy = { pkg = "lin-community/energy", version = "^0.1.2" }
 ```
 
 ## 快速开始
@@ -31,6 +31,15 @@ pub fun Main() {
 	_ = client.BuildStartDt()
 }
 ```
+
+## 性能基准
+
+基于 Apple Silicon 实测（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench --opt speed --samples 5 --time 200ms .`）：
+
+| 基准用例 | 0.1.1 | 0.1.2 | 提速 | 吞吐 | B/op | allocs/op |
+|---|---:|---:|---:|---:|---:|---:|
+| `BenchIec104ApduDecode` | 420.5 ns | **313.9 ns** | **1.34x** | 60.8 MB/s | 81 B | 2 |
+| `BenchDlt645FrameDecode` | 316.1 ns | **302.9 ns** | **1.04x** | 50.4 MB/s | 64 B | 2 |
 
 ## 许可证
 

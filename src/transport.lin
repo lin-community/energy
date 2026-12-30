@@ -81,6 +81,9 @@ pub fun OcppProtocol(limits: GridLimits) -> smart_socket.Protocol[OcppMessage] {
 					} else {
 						0
 					}
+					if lineLen > limits.maxOcppMessageBytes {
+						return .Err(smart_socket.SocketError.New(.LimitExceeded, "OCPP frame exceeds maxOcppMessageBytes"))
+					}
 					let lineBytes = buf.ReadableSlice()[0..lineLen]
 					if !smart_socket.IsValidUtf8Bytes(lineBytes) {
 						return .Err(smart_socket.SocketError.New(.Protocol, "invalid UTF-8 in OCPP frame"))
@@ -163,7 +166,8 @@ def Iec104TcpServer {
 						for i < frames.Len() {
 							match EncodeIec104Wire(frames[i], limits) {
 								.Ok(wire) => {
-									_ = sess.Write(wire.AsSlice())
+									var owned = wire
+									_ = sess.WriteOwned(var owned)
 								}
 								.Err(_) => {
 									sess.Close(true)
@@ -256,8 +260,8 @@ def Iec104TcpClient {
 			.Some(s) => s
 			.None => return .Err(GridError.New(.Transport, "IEC 104 client not connected"))
 		}
-		let wire = try EncodeIec104Wire(frame, self.limits)
-		match sess.Write(wire.AsSlice()) {
+		var wire = try EncodeIec104Wire(frame, self.limits)
+		match sess.WriteOwned(var wire) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(GridError.New(.Transport, e.message))
 		}

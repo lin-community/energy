@@ -107,19 +107,24 @@ pub fun DecodeBerTlv(buf: Slice[U8], offset: I64, limits: GridLimits) -> struct(
 	}
 }
 
-fun EncodeBerInt(v: I64) -> List[U8] {
-	let out = List[U8].WithCapacity(4)
+@Inline
+fun AppendBerIntTlv(tag: U8, v: I64, out: List[U8]) {
 	if v >= -128 && v <= 127 {
+		out.Push(tag)
+		out.Push(1u8)
 		out.Push((v & 0xFF) as U8)
-		return out
+		return
 	}
 	if v >= -32_768 && v <= 32_767 {
+		out.Push(tag)
+		out.Push(2u8)
 		out.Push(((v >> 8) & 0xFF) as U8)
 		out.Push((v & 0xFF) as U8)
-		return out
+		return
 	}
+	out.Push(tag)
+	out.Push(4u8)
 	bytes.AppendU32Be(out, v as U32)
-	out
 }
 
 fun DecodeBerInt(raw: Slice[U8]) -> I64 ! GridError {
@@ -156,18 +161,21 @@ pub fun EncodeMmsData(val: MmsData, depth: I64, limits: GridLimits, out: List[U8
 			try EncodeBerTlv(0x83u8, raw.AsSlice(), out)
 		}
 		.Integer(n) => {
-			let raw = EncodeBerInt(n)
-			try EncodeBerTlv(0x85u8, raw.AsSlice(), out)
+			AppendBerIntTlv(0x85u8, n, out)
 		}
 		.Unsigned(u) => {
-			let raw = EncodeBerInt(u as I64)
-			try EncodeBerTlv(0x86u8, raw.AsSlice(), out)
+			AppendBerIntTlv(0x86u8, u as I64, out)
 		}
 		.Float32(f) => {
 			// IEC 61850 MMS floating-point: 1-byte exponent width (8) + 4-byte IEEE-754 big-endian
-			let raw = List[U8].WithCapacity(5)
-			raw.Push(8u8)
-			bytes.AppendU32Be(raw, f.ToBits())
+			let bits = f.ToBits()
+			let raw: Array[U8, 5] = [
+				8u8,
+				((bits >> 24u32) & 0xFFu32) as U8,
+				((bits >> 16u32) & 0xFFu32) as U8,
+				((bits >> 8u32) & 0xFFu32) as U8,
+				(bits & 0xFFu32) as U8,
+			]
 			try EncodeBerTlv(0x87u8, raw.AsSlice(), out)
 		}
 		.VisibleString(s) => {
@@ -272,41 +280,41 @@ pub fun EncodeMmsPdu(pdu: MmsPdu, limits: GridLimits, var out: List[U8]) -> Unit
 	match pdu {
 		.InitiateRequest(p) => {
 			outerTag = MMS_TAG_INITIATE_REQ
-			try EncodeBerTlv(0x80u8, EncodeBerInt(p.maxPduSize).AsSlice(), body)
-			try EncodeBerTlv(0x81u8, EncodeBerInt(p.maxServOutstandingCalling).AsSlice(), body)
-			try EncodeBerTlv(0x82u8, EncodeBerInt(p.maxServOutstandingCalled).AsSlice(), body)
-			try EncodeBerTlv(0x83u8, EncodeBerInt(p.maxDataNestingLevel).AsSlice(), body)
+			AppendBerIntTlv(0x80u8, p.maxPduSize, body)
+			AppendBerIntTlv(0x81u8, p.maxServOutstandingCalling, body)
+			AppendBerIntTlv(0x82u8, p.maxServOutstandingCalled, body)
+			AppendBerIntTlv(0x83u8, p.maxDataNestingLevel, body)
 		}
 		.InitiateResponse(p) => {
 			outerTag = MMS_TAG_INITIATE_RESP
-			try EncodeBerTlv(0x80u8, EncodeBerInt(p.maxPduSize).AsSlice(), body)
-			try EncodeBerTlv(0x81u8, EncodeBerInt(p.maxServOutstandingCalling).AsSlice(), body)
-			try EncodeBerTlv(0x82u8, EncodeBerInt(p.maxServOutstandingCalled).AsSlice(), body)
-			try EncodeBerTlv(0x83u8, EncodeBerInt(p.maxDataNestingLevel).AsSlice(), body)
+			AppendBerIntTlv(0x80u8, p.maxPduSize, body)
+			AppendBerIntTlv(0x81u8, p.maxServOutstandingCalling, body)
+			AppendBerIntTlv(0x82u8, p.maxServOutstandingCalled, body)
+			AppendBerIntTlv(0x83u8, p.maxDataNestingLevel, body)
 		}
 		.ReadRequest(invokeId, ref) => {
 			outerTag = MMS_TAG_CONFIRMED_REQ
-			try EncodeBerTlv(0x02u8, EncodeBerInt(invokeId).AsSlice(), body)
-			let readBody = List[U8].New()
+			AppendBerIntTlv(0x02u8, invokeId, body)
+			let readBody = List[U8].WithCapacity(ref.domainId.Len() + ref.itemId.Len() + 8)
 			try EncodeBerTlv(0x1Au8, ref.domainId.Bytes(), readBody)
 			try EncodeBerTlv(0x1Au8, ref.itemId.Bytes(), readBody)
 			try EncodeBerTlv(MMS_SVC_READ, readBody.AsSlice(), body)
 		}
 		.ReadResponse(invokeId, val) => {
 			outerTag = MMS_TAG_CONFIRMED_RESP
-			try EncodeBerTlv(0x02u8, EncodeBerInt(invokeId).AsSlice(), body)
-			let readBody = List[U8].New()
+			AppendBerIntTlv(0x02u8, invokeId, body)
+			let readBody = List[U8].WithCapacity(32)
 			try EncodeMmsData(val, 0, limits, readBody)
 			try EncodeBerTlv(MMS_SVC_READ, readBody.AsSlice(), body)
 		}
 		.ConfirmedError(invokeId, errCode) => {
 			outerTag = MMS_TAG_CONFIRMED_ERR
-			try EncodeBerTlv(0x02u8, EncodeBerInt(invokeId).AsSlice(), body)
-			try EncodeBerTlv(0x80u8, EncodeBerInt(errCode).AsSlice(), body)
+			AppendBerIntTlv(0x02u8, invokeId, body)
+			AppendBerIntTlv(0x80u8, errCode, body)
 		}
 		.InformationReport(reportName, val) => {
 			outerTag = MMS_TAG_UNCONFIRMED
-			let rptBody = List[U8].New()
+			let rptBody = List[U8].WithCapacity(reportName.Len() + 32)
 			try EncodeBerTlv(0x1Au8, reportName.Bytes(), rptBody)
 			try EncodeMmsData(val, 0, limits, rptBody)
 			try EncodeBerTlv(MMS_SVC_INFO_REPORT, rptBody.AsSlice(), body)
