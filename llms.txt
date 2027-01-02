@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -89,10 +89,6 @@ DL/T 645-2007 smart electricity meter framing, BCD address/value codecs, and San
 - `pub enum Iec104Frame { IFrame(U16, U16, Iec104Asdu) SFrame(U16) UFrame(UFrameCommand) }` — Decoded IEC 60870-5-104 APDU frame (`I`, `S`, or `U` format).
 - `pub fun NextSeq15(seq: U16) -> U16` — Advances a 15-bit IEC 104 sequence number modulo 32768.
 - `pub fun SeqDiff15(newer: U16, older: U16) -> I64` — Computes forward modular distance `(newer - older) mod 32768`.
-- `pub fun EncodeAsdu(asdu: Iec104Asdu) -> Result[List[U8],GridError]` — Encodes an `Iec104Asdu` into bytes.
-- `pub fun DecodeAsdu(buf: Slice[U8]) -> Result[Iec104Asdu,GridError]` — Decodes an `Iec104Asdu` from bytes.
-- `pub fun EncodeIec104Frame(frame: Iec104Frame, limits: GridLimits, var out: List[U8]) -> Result[Unit,GridError]` — Encodes an `Iec104Frame` into APCI+ASDU wire bytes, appending to `out`.
-- `pub fun TryDecodeIec104Frame(buf: Slice[U8], limits: GridLimits) -> Result[Option[AnonPos(Iec104Frame,I64)],GridError]` — Attempts to decode one complete `Iec104Frame` from `buf`, returning `(frame, consumedBytes)` or `.None` on half-packet.
 - `pub struct Iec104Station { pub isServer: Bool pub commonAddr: U16 pub dtActive: Bool pub vS: U16 pub vR: U16 pub ackSeq: U16 pub unackedRecv: I64 pub kWindow: I64 pub wThreshold: I64 pub telemetryPoints: List[Iec104InfoObject] pub receivedAsdus: List[Iec104Asdu] }` — Sans-IO IEC 60870-5-104 Client / Server station state machine with mod-32768 `k`/`w` windowing.
 - `pub fun Iec104Station.NewClient(commonAddr: U16) -> Iec104Station` — Creates a new IEC 104 Client station (`k = 12`, `w = 8`).
 - `pub fun Iec104Station.NewServer(commonAddr: U16) -> Iec104Station` — Creates a new IEC 104 Server / Outstation (`k = 12`, `w = 8`).
@@ -105,6 +101,10 @@ DL/T 645-2007 smart electricity meter framing, BCD address/value codecs, and San
 - `pub fun Iec104Station.BuildIFrame(var self, asdu: Iec104Asdu) -> Result[Iec104Frame,GridError]` — Builds an outbound I-frame carrying `asdu`, enforcing `dtActive` and `k`-window backpressure.
 - `pub fun Iec104Station.BuildGeneralInterrogation(var self) -> Result[Iec104Frame,GridError]` — Builds a General Interrogation (`C_IC_NA_1`, QOI=20) I-frame.
 - `pub fun Iec104Station.HandleFrame(var self, frame: Iec104Frame) -> Result[List[Iec104Frame],GridError]` — Processes an inbound `Iec104Frame` and returns zero or more protocol reply frames.
+- `pub fun EncodeAsdu(asdu: Iec104Asdu) -> Result[List[U8],GridError]` — Encodes an `Iec104Asdu` into bytes.
+- `pub fun DecodeAsdu(buf: Slice[U8]) -> Result[Iec104Asdu,GridError]` — Decodes an `Iec104Asdu` from bytes.
+- `pub fun EncodeIec104Frame(frame: Iec104Frame, limits: GridLimits, var out: List[U8]) -> Result[Unit,GridError]` — Encodes an `Iec104Frame` into APCI+ASDU wire bytes, appending to `out`.
+- `pub fun TryDecodeIec104Frame(buf: Slice[U8], limits: GridLimits) -> Result[Option[AnonPos(Iec104Frame,I64)],GridError]` — Attempts to decode one complete `Iec104Frame` from `buf`, returning `(frame, consumedBytes)` or `.None` on half-packet.
 - `pub const MMS_TAG_CONFIRMED_REQ: U8` — MMS-lite outer context-specific BER tags (ISO 9506).
 - `pub const MMS_TAG_CONFIRMED_RESP: U8` — MMS-lite outer context-specific BER tags (ISO 9506).
 - `pub const MMS_TAG_CONFIRMED_ERR: U8` — MMS-lite outer context-specific BER tags (ISO 9506).

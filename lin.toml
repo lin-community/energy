@@ -1,6 +1,6 @@
 [package]
 name = "energy"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin power and energy telemetry protocol suite: IEC 60870-5-104, DL/T 645-2007, OCPP 1.6J/2.0.1 JSON-RPC, IEC 61850 MMS-lite BER/TLV, and smart-socket TCP adapters."
